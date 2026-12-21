@@ -650,6 +650,72 @@ class TestFetcherTransactionsHardening:
         assert len(txs.investment) == 1
         assert txs.investment[0].shares == Dezimal("0.316355")
 
+    def _round_up_tx(self, event_type="SPARE_CHANGE_AGGREGATE"):
+        return {
+            "id": "tx-round-up",
+            "title": "Example ETF",
+            "subtitle": "Round up",
+            "status": "EXECUTED",
+            "eventType": event_type,
+            "timestamp": "2024-06-10T13:52:18.218+0000",
+            "amount": {"currency": "EUR", "value": -5.81},
+            "icon": "logos/IE0000000003/v2",
+            "details": {
+                "sections": [
+                    {"title": "You invested €5.81", "type": "header", "data": {}},
+                    {
+                        "title": "Overview",
+                        "type": "table",
+                        "data": [
+                            {"title": "Round up", "detail": {"text": "Completed"}},
+                            {"title": "Asset", "detail": {"text": "Example ETF"}},
+                            {"title": "Accrued", "detail": {"text": "€5.81"}},
+                            {
+                                "title": "Transaction",
+                                "detail": {
+                                    "text": "0.208318 x  €27.89",
+                                    "displayValue": {
+                                        "text": "€27.89",
+                                        "prefix": "0.208318 x ",
+                                    },
+                                },
+                            },
+                            {"title": "Fee", "detail": {"text": "Free"}},
+                            {"title": "Total", "detail": {"text": "€5.81"}},
+                        ],
+                    },
+                ]
+            },
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "event_type",
+        ["SPARE_CHANGE_AGGREGATE", "benefits_spare_change_execution"],
+    )
+    async def test_round_up_execution_mapped_as_buy(self, event_type):
+        txs = await self._map_single(self._round_up_tx(event_type))
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert tx.type == TxType.BUY
+        assert tx.ref == "tx-round-up"
+        assert tx.isin == "IE0000000003"
+        assert tx.shares == Dezimal("0.208318")
+        assert tx.amount == Dezimal("5.81")
+        assert tx.fees == Dezimal(0)
+        assert tx.price == round(Dezimal("5.81") / Dezimal("0.208318"), 4)
+
+    @pytest.mark.asyncio
+    async def test_round_up_without_execution_skipped(self):
+        pending = self._round_up_tx()
+        pending["status"] = "PENDING"
+        without_shares = self._round_up_tx()
+        without_shares["details"]["sections"][1]["data"].pop(3)
+
+        assert (await self._map_single(pending)).investment == []
+        assert (await self._map_single(without_shares)).investment == []
+
     @pytest.mark.asyncio
     async def test_savings_plan_execution_with_nested_shares_mapped_as_buy(self):
         raw_tx = self._buy_tx(tx_id="tx-plan", isin="IE0000000002")
