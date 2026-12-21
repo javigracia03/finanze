@@ -66,6 +66,18 @@ def parse_sub_section_float(section: dict, fallback_locale: str) -> Dezimal | No
     return parse_float(value, fallback_locale)
 
 
+def parse_execution_shares(section: dict, fallback_locale: str) -> Dezimal | None:
+    # Saveback and round-up executions only show "<shares> x <price>" in the overview
+    detail = (section or {}).get("detail") or {}
+    value = (detail.get("displayValue") or {}).get("prefix") or detail.get("text")
+    if not isinstance(value, str):
+        return None
+    match = re.match(r"\s*([\d.,]+)\s*[x×]", value)
+    if not match:
+        return None
+    return parse_float(match.group(1), fallback_locale)
+
+
 def infer_locale_from_section(section: dict) -> str | None:
     if not section:
         return None
@@ -406,7 +418,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 name=name,
                 isin=isin,
                 market=market or None,
-                shares=shares,
+                shares=Dezimal(shares),
                 initial_investment=initial_investment,
                 average_buy_price=average_buy,
                 market_value=market_value,
@@ -596,6 +608,12 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
             products=products,
         )
 
+    # Only executions carrying shares become BUYs, any other event of these types is skipped
+    SAVINGS_PLAN_TX_TYPES = [
+        "SAVINGS_PLAN",
+        "SAVEBACK_AGGREGATE",
+    ]
+
     TRADE_TX_TYPES = [
         "TRADE_INVOICE",
         "ORDER_EXECUTED",
@@ -605,7 +623,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
         "TRADING_SAVINGSPLAN_EXECUTED",
         "PRIVATE_MARKETS_ORDER_CREATED",
         "TRADE_CORRECTED",
-    ]
+    ] + SAVINGS_PLAN_TX_TYPES
 
     ACCOUNT_INTEREST_TX_TYPES = [
         "INTEREST_PAYOUT",
@@ -972,8 +990,10 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
         if net_amount_val > 0 and "sell" in subtitle:
             tx_type = TxType.SELL
         elif (
-            net_amount_val < 0 and "buy" in subtitle
-        ) or "saving executed" in subtitle:
+            (net_amount_val < 0 and "buy" in subtitle)
+            or "saving executed" in subtitle
+            or (net_amount_val < 0 and event_type in self.SAVINGS_PLAN_TX_TYPES)
+        ):
             tx_type = TxType.BUY
         elif event_type in self.DIVIDEND_TX_TYPES:
             tx_type = TxType.DIVIDEND
@@ -1072,6 +1092,8 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                         get_section(section_data, "Tax"), inferred_locale
                     )
                     taxes = abs(taxes) if taxes else None
+            if shares is None:
+                shares = parse_execution_shares(sub_tx_section, inferred_locale)
 
         fees = fees or 0
         taxes = taxes or 0
