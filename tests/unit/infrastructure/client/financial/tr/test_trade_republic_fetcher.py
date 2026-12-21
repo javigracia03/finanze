@@ -726,6 +726,43 @@ class TestFetcherTransactionsHardening:
         assert (await self._map_single(without_amount)).investment == []
 
     @pytest.mark.asyncio
+    async def test_dividend_without_shares_mapped_without_shares(self):
+        raw_tx = {
+            "id": "tx-dividend",
+            "title": "Example Corp",
+            "subtitle": "Cash dividend",
+            "status": "EXECUTED",
+            "eventType": "SSP_CORPORATE_ACTION_CASH",
+            "timestamp": "2026-06-26T13:51:37.901+0000",
+            "amount": {"currency": "EUR", "value": 0.37},
+            "icon": "logos/US0000000003/v2",
+            "details": {
+                "sections": [
+                    {"title": "You received €0.37", "type": "header", "data": {}},
+                    {
+                        "title": "Overview",
+                        "type": "table",
+                        "data": [
+                            {"title": "Status", "detail": {"text": "Executed"}},
+                            {"title": "Asset", "detail": {"text": "Example Corp"}},
+                        ],
+                    },
+                ]
+            },
+        }
+
+        txs = await self._map_single(raw_tx, type_id="STOCK")
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert tx.type == TxType.DIVIDEND
+        assert tx.isin == "US0000000003"
+        assert tx.shares is None
+        assert tx.price == Dezimal(0)
+        assert tx.amount == Dezimal("0.37")
+        assert tx.net_amount == Dezimal("0.37")
+
+    @pytest.mark.asyncio
     async def test_buy_without_shares_still_skipped(self):
         raw_tx = self._buy_tx()
         raw_tx["details"]["sections"][0]["data"] = [

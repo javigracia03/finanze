@@ -418,7 +418,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 name=name,
                 isin=isin,
                 market=market or None,
-                shares=Dezimal(shares),
+                shares=shares,
                 initial_investment=initial_investment,
                 average_buy_price=average_buy,
                 market_value=market_value,
@@ -1099,7 +1099,11 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
         taxes = taxes or 0
         amount = abs(net_amount_val + fees + taxes)
 
-        if shares is None:
+        # Newer dividend details only show the received total, without shares or tax
+        dividend_without_shares = (
+            tx_type == TxType.DIVIDEND and product_type != ProductType.CRYPTO
+        )
+        if shares is None and not dividend_without_shares:
             self._log.warning(
                 f"Could not get shares for ISIN {isin} transaction {raw_tx['id']}, skipping"
             )
@@ -1107,7 +1111,9 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
 
         # Provided price sometimes doesn't match with the executed price, or it has another currency
         # In Private Equity we don't have shares
-        if shares != 0:
+        if shares is None:
+            price = Dezimal(0)
+        elif shares != 0:
             price = round(amount / shares, 4)
         else:
             price = amount
@@ -1124,7 +1130,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 entity=TRADE_REPUBLIC,
                 net_amount=Dezimal(net_amount),
                 isin=isin,
-                shares=Dezimal(shares),
+                shares=shares,
                 price=Dezimal(price),
                 market=None,
                 fees=Dezimal(fees),
@@ -1174,7 +1180,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 net_amount=Dezimal(net_amount),
                 isin=isin,
                 ticker=None,
-                shares=Dezimal(shares),
+                shares=shares,
                 price=Dezimal(price),
                 market=None,
                 fees=Dezimal(fees),
