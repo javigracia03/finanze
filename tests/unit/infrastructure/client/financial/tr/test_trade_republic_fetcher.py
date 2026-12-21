@@ -764,6 +764,43 @@ class TestFetcherTransactionsHardening:
         assert tx.amount == Dezimal(25)
 
     @pytest.mark.asyncio
+    async def test_legacy_savings_plan_invoice_mapped_as_buy(self):
+        raw_tx = self._buy_tx(tx_id="tx-plan-invoice", isin="IE0000000004")
+        raw_tx["eventType"] = "SAVINGS_PLAN_INVOICE_CREATED"
+        raw_tx["subtitle"] = "Savings plan executed"
+        raw_tx["amount"] = {"currency": "EUR", "value": -50.0}
+        raw_tx["details"] = {
+            "sections": [
+                {"title": "You invested €50.00", "type": "header", "data": {}},
+                {
+                    "title": "Overview",
+                    "data": [
+                        {"title": "Status", "detail": {"text": "Executed"}},
+                        {"title": "Order type", "detail": {"text": "Savings plan"}},
+                    ],
+                },
+                {
+                    "title": "Transaction",
+                    "data": [
+                        {"title": "Shares", "detail": {"text": "0.4"}},
+                        {"title": "Share price", "detail": {"text": "€125.00"}},
+                        {"title": "Fee", "detail": {"text": "Free"}},
+                        {"title": "Total", "detail": {"text": "€50.00"}},
+                    ],
+                },
+            ]
+        }
+
+        txs = await self._map_single(raw_tx)
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert tx.type == TxType.BUY
+        assert tx.shares == Dezimal("0.4")
+        assert tx.amount == Dezimal(50)
+        assert tx.fees == Dezimal(0)
+
+    @pytest.mark.asyncio
     async def test_savings_plan_event_without_execution_skipped(self):
         notice = {
             "id": "tx-plan-notice",
