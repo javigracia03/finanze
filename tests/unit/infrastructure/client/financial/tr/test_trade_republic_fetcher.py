@@ -532,6 +532,55 @@ class TestFetcherTransactionsHardening:
         assert txs.account == []
 
     @pytest.mark.asyncio
+    async def test_nested_sections_with_text_data_do_not_skip_tx(self):
+        fetcher = _make_fetcher()
+        raw_tx = self._buy_tx()
+        raw_tx["details"] = {
+            "sections": [
+                {
+                    "title": "Transaction",
+                    "data": [
+                        {"title": "Fee", "detail": {"text": "1.00"}},
+                        {
+                            "title": "Transaction",
+                            "detail": {
+                                "action": {
+                                    "payload": {
+                                        "sections": [
+                                            {"type": "header", "data": "Buy order"},
+                                            {
+                                                "type": "table",
+                                                "data": [
+                                                    {
+                                                        "title": "Shares",
+                                                        "detail": {"text": "2"},
+                                                    }
+                                                ],
+                                            },
+                                        ]
+                                    }
+                                }
+                            },
+                        },
+                    ],
+                }
+            ]
+        }
+        fetcher._client.get_instrument_details = AsyncMock(
+            return_value={"typeId": "STOCK"}
+        )
+        fetcher._client.get_transactions = AsyncMock(return_value=[raw_tx])
+        fetcher._client.close = AsyncMock()
+
+        txs = await fetcher.transactions(set(), FetchOptions())
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert tx.type == TxType.BUY
+        assert tx.shares == Dezimal(2)
+        assert tx.fees == Dezimal(1)
+
+    @pytest.mark.asyncio
     async def test_bond_and_derivative_txs_skipped_not_stock_tx(self):
         fetcher = _make_fetcher()
         bond_tx = self._buy_tx("tx-bond", "DE0001102309")
