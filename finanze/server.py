@@ -254,6 +254,9 @@ from infrastructure.client.entity.crypto.zerion.zerion_fetcher import ZerionFetc
 from infrastructure.client.entity.exchange.binance.binance_fetcher import (
     BinanceFetcher,
 )
+from infrastructure.client.entity.exchange.bitvavo.bitvavo_fetcher import (
+    BitvavoFetcher,
+)
 from infrastructure.client.entity.exchange.polymarket.polymarket_fetcher import (
     PolymarketFetcher,
 )
@@ -665,6 +668,7 @@ class FinanzeServer:
                 domain.native_entities.CRESCENTA: CrescentaFetcher(),
                 domain.native_entities.TRADING212: Trading212Fetcher(),
                 domain.native_entities.BINANCE: BinanceFetcher(),
+                domain.native_entities.BITVAVO: BitvavoFetcher(),
                 domain.native_entities.POLYMARKET: polymarket_fetcher,
             }
 
