@@ -131,10 +131,12 @@ def parse_float(value: str, fallback_locale: str) -> Dezimal:
 
 
 def get_section(d, title):
-    if not d:
+    if not isinstance(d, list):
         return None
     for section in d:
-        if title.lower() in section.get("title", "").lower():
+        if not isinstance(section, dict):
+            continue
+        if title.lower() in (section.get("title") or "").lower():
             return section
     return None
 
