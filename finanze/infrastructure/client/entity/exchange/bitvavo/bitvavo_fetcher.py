@@ -1,4 +1,5 @@
 import logging
+from collections import Counter
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -35,6 +36,10 @@ TRANSFER_TX_TYPES = {
 }
 
 REWARD_TX_TYPES = {"staking", "fixed_staking", "distribution", "rebate", "affiliate"}
+
+# Without a start date the account history returned only the latest weeks of
+# transactions in practice, although the API docs say it returns all of them
+HISTORY_START_MS = 0
 
 
 def _to_dezimal(value) -> Dezimal | None:
@@ -115,7 +120,12 @@ class BitvavoFetcher(FinancialEntityFetcher):
     async def transactions(
         self, registered_txs: set[str], options: FetchOptions
     ) -> Transactions:
-        history = await self._client.get_account_history()
+        history = await self._client.get_account_history(from_date_ms=HISTORY_START_MS)
+        self._log.info(
+            "Received %d Bitvavo history items: %s",
+            len(history),
+            dict(Counter((item.get("type") or "").lower() for item in history)),
+        )
 
         investment_txs = []
         for item in history:

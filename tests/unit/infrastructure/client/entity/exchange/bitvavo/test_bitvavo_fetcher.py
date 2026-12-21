@@ -153,6 +153,15 @@ async def test_registered_and_unsupported_transactions_are_skipped():
 
 
 @pytest.mark.asyncio
+async def test_history_is_requested_from_the_beginning():
+    fetcher = _fetcher([BUY])
+
+    await _transactions(fetcher)
+
+    fetcher._client.get_account_history.assert_awaited_once_with(from_date_ms=0)
+
+
+@pytest.mark.asyncio
 async def test_malformed_transaction_does_not_drop_the_others():
     broken = {**BUY, "transactionId": "broken", "priceAmount": "not-a-number"}
 
