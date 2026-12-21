@@ -612,6 +612,9 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
     SAVINGS_PLAN_TX_TYPES = [
         "SAVINGS_PLAN",
         "SAVEBACK_AGGREGATE",
+        "SPARE_CHANGE_AGGREGATE",
+        "BENEFITS_SPARE_CHANGE_EXECUTION",
+        "SAVINGS_PLAN_INVOICE_CREATED",
     ]
 
     TRADE_TX_TYPES = [
