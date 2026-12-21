@@ -580,6 +580,199 @@ class TestFetcherTransactionsHardening:
         assert tx.shares == Dezimal(2)
         assert tx.fees == Dezimal(1)
 
+    async def _map_single(self, raw_tx, type_id="FUND"):
+        fetcher = _make_fetcher()
+        fetcher._client.get_instrument_details = AsyncMock(
+            return_value={"typeId": type_id}
+        )
+        fetcher._client.get_transactions = AsyncMock(return_value=[raw_tx])
+        fetcher._client.close = AsyncMock()
+        return await fetcher.transactions(set(), FetchOptions())
+
+    def _saveback_tx(self):
+        return {
+            "id": "tx-saveback",
+            "title": "Example ETF",
+            "subtitle": "Saveback",
+            "status": "EXECUTED",
+            "eventType": "SAVEBACK_AGGREGATE",
+            "timestamp": "2024-07-02T13:53:44.125+0000",
+            "amount": {"currency": "EUR", "value": -15.0},
+            "icon": "logos/IE0000000001/v2",
+            "details": {
+                "sections": [
+                    {"title": "You received €15.00", "type": "header", "data": {}},
+                    {
+                        "title": "Overview",
+                        "type": "table",
+                        "data": [
+                            {"title": "Saveback", "detail": {"text": "Completed"}},
+                            {"title": "Accrued", "detail": {"text": "+ €15.00"}},
+                            {
+                                "title": "Transaction",
+                                "detail": {
+                                    "text": "0.501924 x €29.89",
+                                    "displayValue": {
+                                        "text": "€29.89",
+                                        "prefix": "0.501924 x ",
+                                    },
+                                },
+                            },
+                            {"title": "Fee", "detail": {"text": "Free"}},
+                            {"title": "Total", "detail": {"text": "+ €15.00"}},
+                        ],
+                    },
+                ]
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_saveback_execution_mapped_as_buy(self):
+        txs = await self._map_single(self._saveback_tx())
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert tx.type == TxType.BUY
+        assert tx.isin == "IE0000000001"
+        assert tx.shares == Dezimal("0.501924")
+        assert tx.amount == Dezimal(15)
+        assert tx.fees == Dezimal(0)
+        assert tx.price == round(Dezimal(15) / Dezimal("0.501924"), 4)
+
+    @pytest.mark.asyncio
+    async def test_saveback_shares_read_from_text_without_prefix(self):
+        raw_tx = self._saveback_tx()
+        transaction_row = raw_tx["details"]["sections"][1]["data"][2]
+        transaction_row["detail"] = {"text": "0,316355 ×  47,415 €"}
+
+        txs = await self._map_single(raw_tx)
+
+        assert len(txs.investment) == 1
+        assert txs.investment[0].shares == Dezimal("0.316355")
+
+    @pytest.mark.asyncio
+    async def test_savings_plan_execution_with_nested_shares_mapped_as_buy(self):
+        raw_tx = self._buy_tx(tx_id="tx-plan", isin="IE0000000002")
+        raw_tx["eventType"] = "SAVINGS_PLAN"
+        raw_tx["subtitle"] = "Savings plan"
+        raw_tx["amount"] = {"currency": "EUR", "value": "-25.00"}
+        raw_tx["details"] = {
+            "sections": [
+                {
+                    "title": "Overview",
+                    "data": [
+                        {
+                            "title": "Transaction",
+                            "detail": {
+                                "text": "0.5 x €50.00",
+                                "action": {
+                                    "payload": {
+                                        "sections": [
+                                            {
+                                                "type": "table",
+                                                "data": [
+                                                    {
+                                                        "title": "Shares",
+                                                        "detail": {"text": "0.5"},
+                                                    }
+                                                ],
+                                            }
+                                        ]
+                                    }
+                                },
+                            },
+                        },
+                        {"title": "Fee", "detail": {"text": "Free"}},
+                        {"title": "Total", "detail": {"text": "€25.00"}},
+                    ],
+                }
+            ]
+        }
+
+        txs = await self._map_single(raw_tx)
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert tx.type == TxType.BUY
+        assert tx.shares == Dezimal("0.5")
+        assert tx.amount == Dezimal(25)
+
+    @pytest.mark.asyncio
+    async def test_savings_plan_event_without_execution_skipped(self):
+        notice = {
+            "id": "tx-plan-notice",
+            "title": "Example ETF",
+            "subtitle": "Savings plan created",
+            "status": "EXECUTED",
+            "eventType": "SAVINGS_PLAN",
+            "timestamp": "2024-07-02T13:53:44.125+0000",
+            "amount": {"currency": "EUR", "value": -25.0},
+            "icon": "logos/IE0000000002/v2",
+            "details": {
+                "sections": [
+                    {
+                        "title": "Overview",
+                        "data": [
+                            {"title": "Status", "detail": {"text": "Active"}},
+                            {"title": "Amount", "detail": {"text": "€25.00"}},
+                        ],
+                    }
+                ]
+            },
+        }
+        without_amount = {**notice, "id": "tx-plan-changed", "amount": None}
+
+        assert (await self._map_single(notice)).investment == []
+        assert (await self._map_single(without_amount)).investment == []
+
+    @pytest.mark.asyncio
+    async def test_dividend_without_shares_mapped_without_shares(self):
+        raw_tx = {
+            "id": "tx-dividend",
+            "title": "Example Corp",
+            "subtitle": "Cash dividend",
+            "status": "EXECUTED",
+            "eventType": "SSP_CORPORATE_ACTION_CASH",
+            "timestamp": "2026-06-26T13:51:37.901+0000",
+            "amount": {"currency": "EUR", "value": 0.37},
+            "icon": "logos/US0000000003/v2",
+            "details": {
+                "sections": [
+                    {"title": "You received €0.37", "type": "header", "data": {}},
+                    {
+                        "title": "Overview",
+                        "type": "table",
+                        "data": [
+                            {"title": "Status", "detail": {"text": "Executed"}},
+                            {"title": "Asset", "detail": {"text": "Example Corp"}},
+                        ],
+                    },
+                ]
+            },
+        }
+
+        txs = await self._map_single(raw_tx, type_id="STOCK")
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert tx.type == TxType.DIVIDEND
+        assert tx.isin == "US0000000003"
+        assert tx.shares is None
+        assert tx.price == Dezimal(0)
+        assert tx.amount == Dezimal("0.37")
+        assert tx.net_amount == Dezimal("0.37")
+
+    @pytest.mark.asyncio
+    async def test_buy_without_shares_still_skipped(self):
+        raw_tx = self._buy_tx()
+        raw_tx["details"]["sections"][0]["data"] = [
+            {"title": "Fee", "detail": {"text": "1.00"}}
+        ]
+
+        txs = await self._map_single(raw_tx, type_id="STOCK")
+
+        assert txs.investment == []
+
     @pytest.mark.asyncio
     async def test_bond_and_derivative_txs_skipped_not_stock_tx(self):
         fetcher = _make_fetcher()

@@ -66,6 +66,18 @@ def parse_sub_section_float(section: dict, fallback_locale: str) -> Dezimal | No
     return parse_float(value, fallback_locale)
 
 
+def parse_execution_shares(section: dict, fallback_locale: str) -> Dezimal | None:
+    # Saveback and round-up executions only show "<shares> x <price>" in the overview
+    detail = (section or {}).get("detail") or {}
+    value = (detail.get("displayValue") or {}).get("prefix") or detail.get("text")
+    if not isinstance(value, str):
+        return None
+    match = re.match(r"\s*([\d.,]+)\s*[x×]", value)
+    if not match:
+        return None
+    return parse_float(match.group(1), fallback_locale)
+
+
 def infer_locale_from_section(section: dict) -> str | None:
     if not section:
         return None
@@ -596,6 +608,12 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
             products=products,
         )
 
+    # Only executions carrying shares become BUYs, any other event of these types is skipped
+    SAVINGS_PLAN_TX_TYPES = [
+        "SAVINGS_PLAN",
+        "SAVEBACK_AGGREGATE",
+    ]
+
     TRADE_TX_TYPES = [
         "TRADE_INVOICE",
         "ORDER_EXECUTED",
@@ -605,7 +623,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
         "TRADING_SAVINGSPLAN_EXECUTED",
         "PRIVATE_MARKETS_ORDER_CREATED",
         "TRADE_CORRECTED",
-    ]
+    ] + SAVINGS_PLAN_TX_TYPES
 
     ACCOUNT_INTEREST_TX_TYPES = [
         "INTEREST_PAYOUT",
@@ -972,8 +990,10 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
         if net_amount_val > 0 and "sell" in subtitle:
             tx_type = TxType.SELL
         elif (
-            net_amount_val < 0 and "buy" in subtitle
-        ) or "saving executed" in subtitle:
+            (net_amount_val < 0 and "buy" in subtitle)
+            or "saving executed" in subtitle
+            or (net_amount_val < 0 and event_type in self.SAVINGS_PLAN_TX_TYPES)
+        ):
             tx_type = TxType.BUY
         elif event_type in self.DIVIDEND_TX_TYPES:
             tx_type = TxType.DIVIDEND
@@ -1072,12 +1092,18 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                         get_section(section_data, "Tax"), inferred_locale
                     )
                     taxes = abs(taxes) if taxes else None
+            if shares is None:
+                shares = parse_execution_shares(sub_tx_section, inferred_locale)
 
         fees = fees or 0
         taxes = taxes or 0
         amount = abs(net_amount_val + fees + taxes)
 
-        if shares is None:
+        # Newer dividend details only show the received total, without shares or tax
+        dividend_without_shares = (
+            tx_type == TxType.DIVIDEND and product_type != ProductType.CRYPTO
+        )
+        if shares is None and not dividend_without_shares:
             self._log.warning(
                 f"Could not get shares for ISIN {isin} transaction {raw_tx['id']}, skipping"
             )
@@ -1085,7 +1111,9 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
 
         # Provided price sometimes doesn't match with the executed price, or it has another currency
         # In Private Equity we don't have shares
-        if shares != 0:
+        if shares is None:
+            price = Dezimal(0)
+        elif shares != 0:
             price = round(amount / shares, 4)
         else:
             price = amount
@@ -1102,7 +1130,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 entity=TRADE_REPUBLIC,
                 net_amount=Dezimal(net_amount),
                 isin=isin,
-                shares=Dezimal(shares),
+                shares=shares,
                 price=Dezimal(price),
                 market=None,
                 fees=Dezimal(fees),
@@ -1152,7 +1180,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 net_amount=Dezimal(net_amount),
                 isin=isin,
                 ticker=None,
-                shares=Dezimal(shares),
+                shares=shares,
                 price=Dezimal(price),
                 market=None,
                 fees=Dezimal(fees),
