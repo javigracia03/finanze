@@ -142,15 +142,21 @@ def parse_float(value: str, fallback_locale: str) -> Dezimal:
     return Dezimal(value)
 
 
-def get_section(d, title):
+def get_section(d, *titles):
     if not isinstance(d, list):
         return None
     for section in d:
         if not isinstance(section, dict):
             continue
-        if title.lower() in (section.get("title") or "").lower():
+        section_title = (section.get("title") or "").lower()
+        if any(title.lower() in section_title for title in titles):
             return section
     return None
+
+
+# details come in the language of the account, which may not be English
+SHARES_TITLES = ("Shares", "Actions")
+TAX_TITLES = ("Tax", "Impôt")
 
 
 STRUCTURE_LABEL_MAX_LENGTH = 40
@@ -1133,9 +1139,11 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
             get_section(tx_section, "Total")
         ) or infer_locale_from_section(get_section(tx_section, "Fee"))
         shares = parse_sub_section_float(
-            get_section(tx_section, "Shares"), inferred_locale
+            get_section(tx_section, *SHARES_TITLES), inferred_locale
         )
-        taxes = parse_sub_section_float(get_section(tx_section, "Tax"), inferred_locale)
+        taxes = parse_sub_section_float(
+            get_section(tx_section, *TAX_TITLES), inferred_locale
+        )
         taxes = abs(taxes) if taxes else None
         fees = parse_sub_section_float(get_section(tx_section, "Fee"), inferred_locale)
         fees = abs(fees) if fees else None
@@ -1157,11 +1165,11 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 ) or infer_locale_from_section(get_section(tx_section, "Share price"))
                 if not shares or shares == 0:
                     shares = parse_sub_section_float(
-                        get_section(section_data, "Shares"), inferred_locale
+                        get_section(section_data, *SHARES_TITLES), inferred_locale
                     )
                 if not taxes or taxes == 0:
                     taxes = parse_sub_section_float(
-                        get_section(section_data, "Tax"), inferred_locale
+                        get_section(section_data, *TAX_TITLES), inferred_locale
                     )
                     taxes = abs(taxes) if taxes else None
             if shares is None:
