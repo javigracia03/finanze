@@ -558,6 +558,20 @@ async def test_registered_cash_still_produces_dividend_without_duplicate_movemen
         ({"operationRef": "asset @ 0 0000"}, {}),
         ({}, {"marketExpensesPercent": "1"}),
         ({}, {"eventCurrency": "USD"}),
+        ({}, {"originEmissionCurrency": "USD"}),
+        ({}, {"eventCurrency": None, "originEmissionCurrency": None}),
+        (
+            {"currency": "USD"},
+            {"eventCurrency": "USD", "originEmissionCurrency": "USD"},
+        ),
+        (
+            {},
+            {
+                "eventCurrency": "USD",
+                "originEmissionCurrency": "USD",
+                "taxSharesOriginWithholding": "0.0808",
+            },
+        ),
         ({}, {"originEmissionIsin": "wrong-isin"}),
         ({}, {"taxSharesMarketExpenses": "NaN"}),
         ({}, {"taxSharesDestinationWithholding": "-0.01"}),
@@ -583,6 +597,49 @@ async def test_unreconciled_dividend_remains_generic_and_retryable(
         ].threshold
         == paid_date
     )
+
+
+@pytest.mark.asyncio
+async def test_foreign_currency_dividend_is_converted_to_eur_cash_credit():
+    fetcher = _dividend_fetcher(
+        flows=[
+            _dividend_flow(
+                amount="11.37",
+                concept="ACME GOLD CORP @",
+                operationRef="0000 ACME GOLD CORP @ 1000        000000001",
+            )
+        ],
+        events=[
+            _dividend_event(
+                isin="CA0000000001",
+                ticker="ACME US",
+                marketId="XNYS",
+                toolDescription="ACME GOLD CORP",
+            )
+        ],
+        details=_dividend_details(
+            originEmissionIsin="CA0000000001",
+            originEmissionCurrency="USD",
+            eventCurrency="USD",
+            ticker="ACME US",
+            toolDescription="ACME GOLD CORP",
+            taxSharesMarketExpenses="0.02",
+            taxSharesOriginWithholding="0.003",
+            taxSharesDestinationWithholding="0.0038",
+        ),
+    )
+
+    result = await _classify_dividends(fetcher)
+
+    dividend = result["dividends"][0]
+    assert dividend.currency == "EUR"
+    assert dividend.net_amount == Dezimal("11.37")
+    assert dividend.amount == Dezimal("17.23")
+    assert dividend.retentions == Dezimal("5.86")
+    assert dividend.amount == dividend.net_amount + dividend.retentions
+    assert dividend.shares == Dezimal(1000)
+    assert dividend.isin == "CA0000000001"
+    assert result["movements"][0].linked_tx == dividend.ref
 
 
 @pytest.mark.asyncio
