@@ -11,6 +11,9 @@ from datetime import date, datetime, timedelta
 from typing import Optional
 from uuid import UUID
 
+from application.ports.crypto_price_history_provider import (
+    CryptoPriceHistoryProvider,
+)
 from application.ports.entity_port import EntityPort
 from application.ports.exchange_rate_storage import ExchangeRateStorage
 from application.ports.gains_timeline_port import GainsTimelinePort
@@ -21,6 +24,7 @@ from application.ports.instrument_history_provider import InstrumentHistoryProvi
 from application.ports.metal_price_history_provider import MetalPriceHistoryProvider
 from application.ports.instrument_price_history_port import InstrumentPriceHistoryPort
 from application.use_cases.instrument_history_common import (
+    TAIL_SETTLE_DAYS,
     InstrumentHistoryLoader,
     days_between,
 )
@@ -31,7 +35,13 @@ from domain.commodity import (
     WeightUnit,
     to_troy_ounces,
 )
+from domain.crypto_price_history import (
+    CRYPTO_HISTORY_CURRENCY,
+    CryptoDailyClose,
+    cached_source,
+)
 from domain.dezimal import Dezimal
+from domain.exception.exceptions import InstrumentProviderUnavailable
 from domain.exchange_rate import (
     FX_HISTORY_BASE,
     METAL_PRICE_CURRENCIES,
@@ -63,6 +73,7 @@ from domain.gains_timeline import (
 )
 from domain.global_position import EquityType, ProductType
 from domain.instrument import InstrumentDataRequest, InstrumentType
+from domain.instrument_history import InstrumentPricePoint
 from domain.trade_matching import (
     QUANTITY_MATCH_TOLERANCE,
     SHARE_SLACK,
@@ -136,6 +147,10 @@ _CUSTODY_TRANSFER_TYPES = {
     TxType.TRANSFER_IN,
     TxType.TRANSFER_OUT,
 }
+# replayed holdings that can be marked to a market price instead of their cost
+_PRICED_REPLAY_TYPES = frozenset(
+    {ProductType.STOCK_ETF, ProductType.FUND, ProductType.CRYPTO}
+)
 # share of a custody move that may be lost on the way, mostly network fees,
 # which on small coin withdrawals reach a few percent
 _CUSTODY_MAX_QUANTITY_LOSS = Dezimal("0.05")
@@ -489,8 +504,10 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         instrument_history_provider: Optional[InstrumentHistoryProvider] = None,
         instrument_price_history: Optional[InstrumentPriceHistoryPort] = None,
         historic_exchange_rate_provider: Optional[HistoricExchangeRateProvider] = None,
+        crypto_price_history: Optional[CryptoPriceHistoryProvider] = None,
     ):
         self._port = gains_timeline_port
+        self._crypto_price_history = crypto_price_history
         self._historic_fx_provider = historic_exchange_rate_provider
         self._exchange_rate_storage = exchange_rate_storage
         self._entity_port = entity_port
@@ -587,6 +604,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     yesterday,
                     query.from_date,
                     split_ratios,
+                )
+                history_by_key.update(
+                    await self._load_crypto_history(
+                        query, snapshots, flows, yesterday, converter
+                    )
                 )
                 unvalued_in_ids, unvalued_out_ids = self._value_unmatched_transfers(
                     flows, history_by_key
@@ -755,6 +777,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         ):
             # metals are priced in euros and dollars only
             currencies.add(FX_HISTORY_BASE)
+        if self._crypto_price_history is not None and any(
+            flow.product_type == ProductType.CRYPTO for flow in flows
+        ):
+            # past coin prices are known in dollars only
+            currencies.add(CRYPTO_HISTORY_CURRENCY)
         fx_currencies = (
             frozenset(currencies | {base}) if currencies - {base} else frozenset()
         )
@@ -3840,7 +3867,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             if (
                 quantity is not None
                 and quantity > 0
-                and flow.product_type in {ProductType.STOCK_ETF, ProductType.FUND}
+                and flow.product_type in _PRICED_REPLAY_TYPES
             ):
                 prices = history_by_key.get(
                     (flow.product_type, flow.asset_key, flow.currency)
@@ -3982,6 +4009,139 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     proceeds = flow.amount if flow.amount > 0 else removed
                     source.in_flight.append((incoming.moment.date(), removed, proceeds))
         return removed
+
+    async def _load_crypto_history(
+        self,
+        query: GainsTimelineQuery,
+        snapshots: list[AssetSnapshot],
+        flows: list[GainsFlow],
+        yesterday: date,
+        rates: CurrencyConverter,
+    ) -> _PriceHistory:
+        """Daily prices of the replayed coins in the currency each is held in."""
+        if self._crypto_price_history is None:
+            return {}
+        windows = self._crypto_replay_windows(query, snapshots, flows, yesterday)
+        if not windows:
+            return {}
+        external_ids = await self._port.get_crypto_external_ids()
+        history: _PriceHistory = {}
+        for (asset_key, currency), (window_start, window_end) in windows.items():
+            ids = {
+                provider: value
+                for provider, value in external_ids.get(asset_key, {}).items()
+                if value
+            }
+            if not ids:
+                continue
+            closes = await self._crypto_closes(ids, window_start, window_end, yesterday)
+            prices: dict[date, Dezimal] = {}
+            for day, close in closes.items():
+                price = self._convert(
+                    close, CRYPTO_HISTORY_CURRENCY, currency, rates, day
+                )
+                if price is not None:
+                    prices[day] = price
+            if prices:
+                history[(ProductType.CRYPTO, asset_key, currency)] = prices
+        return history
+
+    def _crypto_replay_windows(
+        self,
+        query: GainsTimelineQuery,
+        snapshots: list[AssetSnapshot],
+        flows: list[GainsFlow],
+        yesterday: date,
+    ) -> dict[tuple[str, str], tuple[date, date]]:
+        upper = min(query.to_date or yesterday, yesterday)
+        replay_windows, _ = self._replay_windows(
+            flows, snapshots, query, yesterday, query.from_date
+        )
+        windows: dict[tuple[str, str], tuple[date, date]] = {}
+        for identity, (first_day, last_day, tail_end) in replay_windows.items():
+            if identity[1] != ProductType.CRYPTO:
+                continue
+            key = (identity[2], identity[3])
+            end = max(last_day, min(tail_end, upper))
+            current = windows.get(key)
+            windows[key] = (
+                (min(current[0], first_day), max(current[1], end))
+                if current
+                else (first_day, end)
+            )
+        return windows
+
+    async def _crypto_closes(
+        self,
+        external_ids: dict[str, str],
+        window_start: date,
+        window_end: date,
+        yesterday: date,
+    ) -> dict[date, Dezimal]:
+        """The dollar closes of the window, from the cache and, for the days it
+        lacks, from the providers in a single request."""
+        # the same key the price suggested for a purchase is kept under
+        provider, external_id = sorted(external_ids.items())[0]
+        key = f"{ProductType.CRYPTO.value}:{provider}:{external_id}"
+        storage = self._instrument_price_history
+        closes: dict[date, Dezimal] = {}
+        known_empty: set[date] = set()
+        if storage is not None:
+            stored = await storage.get_history(key, window_start, window_end)
+            closes = {point.date: point.price for point in stored}
+            known_empty = await storage.get_empty_gap_days(
+                key, window_start, window_end
+            )
+        missing = [
+            day
+            for day in days_between(window_start, window_end)
+            if day not in closes and day not in known_empty
+        ]
+        if not missing:
+            return closes
+        try:
+            fetched = await self._crypto_price_history.get_closes(
+                external_ids, missing[0], missing[-1]
+            )
+        except InstrumentProviderUnavailable:
+            # it says nothing about the coin, so it is asked again next time
+            return closes
+        for close in fetched:
+            closes.setdefault(close.day, close.price)
+        if storage is not None:
+            await self._store_crypto_closes(key, fetched, missing, yesterday)
+        return closes
+
+    async def _store_crypto_closes(
+        self,
+        key: str,
+        fetched: list[CryptoDailyClose],
+        missing: list[date],
+        yesterday: date,
+    ) -> None:
+        storage = self._instrument_price_history
+        by_source: dict[str, list[InstrumentPricePoint]] = defaultdict(list)
+        for close in fetched:
+            by_source[cached_source(close)].append(
+                InstrumentPricePoint(
+                    date=close.day,
+                    price=close.price,
+                    currency=CRYPTO_HISTORY_CURRENCY,
+                )
+            )
+        for source, points in by_source.items():
+            await storage.upsert(key, points, source=source)
+        # recent closes may still be on their way, the older gaps will not fill
+        settled_before = yesterday - timedelta(days=TAIL_SETTLE_DAYS)
+        fetched_days = {close.day for close in fetched}
+        await storage.mark_empty_gap_days(
+            key,
+            [
+                day
+                for day in missing
+                if day not in fetched_days and day <= settled_before
+            ],
+        )
 
     async def _load_replay_history(
         self,
@@ -4510,7 +4670,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             quantity is not None
             and quantity > 0
             and history_by_key
-            and snapshot.product_type in {ProductType.STOCK_ETF, ProductType.FUND}
+            and snapshot.product_type in _PRICED_REPLAY_TYPES
         ):
             prices = history_by_key.get(
                 (snapshot.product_type, snapshot.asset_key, snapshot.currency)
@@ -4538,7 +4698,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         history_by_key: Optional[_PriceHistory],
     ) -> bool:
         if (
-            product_type not in {ProductType.STOCK_ETF, ProductType.FUND}
+            product_type not in _PRICED_REPLAY_TYPES
             or not history_by_key
             or position.quantity is None
             or position.quantity <= 0
@@ -4569,7 +4729,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         if (
             day is not None
             and history_by_key
-            and product_type in {ProductType.STOCK_ETF, ProductType.FUND}
+            and product_type in _PRICED_REPLAY_TYPES
             and position.quantity is not None
             and position.quantity > 0
         ):

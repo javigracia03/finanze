@@ -111,6 +111,13 @@ def _build(
     )
 
 
+def _days(from_date, to_date):
+    return [
+        from_date + timedelta(days=offset)
+        for offset in range((to_date - from_date).days + 1)
+    ]
+
+
 def _query():
     return GainsTimelineQuery(
         assets=[GainsAssetFilter(product_type=ProductType.CRYPTO)],
@@ -2480,6 +2487,95 @@ class TestGetGainsTimeline:
 
 
 class TestGetGainsTimelineReplay:
+    @staticmethod
+    def _crypto_use_case(storage=None, closes_in_dollars="150"):
+        from domain.crypto_price_history import CryptoDailyClose
+
+        port = AsyncMock(spec=GainsTimelinePort)
+        port.get_data_version.return_value = "1"
+        port.get_asset_snapshots.return_value = []
+        port.get_flows.return_value = [
+            _flow(date(2025, 2, 3), TxType.BUY, "100", quantity="1")
+        ]
+        port.get_settlements.return_value = []
+        port.get_crypto_external_ids.return_value = {"BTC": {"COINGECKO": "bitcoin"}}
+        exchange = AsyncMock()
+        exchange.get.return_value = {"EUR": {"USD": Dezimal("1.25")}}
+        entity = AsyncMock()
+        entity.get_disabled_entities.return_value = []
+        metal = AsyncMock()
+        metal.get_price_history.return_value = None
+        fx = AsyncMock()
+        fx.get_historic_rates.return_value = (
+            TestGetGainsTimelineHistoricExchangeRates._usd_history({})
+        )
+        crypto = AsyncMock()
+
+        async def closes(external_ids, from_date, to_date):
+            return [
+                CryptoDailyClose(day, Dezimal(closes_in_dollars), "defillama")
+                for day in _days(from_date, to_date)
+            ]
+
+        crypto.get_closes.side_effect = closes
+        use_case = GetGainsTimelineImpl(
+            port,
+            exchange,
+            entity,
+            metal,
+            instrument_price_history=storage,
+            historic_exchange_rate_provider=fx,
+            crypto_price_history=crypto,
+        )
+        return use_case, crypto
+
+    @pytest.mark.asyncio
+    async def test_replayed_coins_are_valued_at_their_past_dollar_price(self):
+        use_case, crypto = self._crypto_use_case()
+
+        result = await use_case.execute(_query())
+
+        by_day = {point.date: point for point in result.points}
+        # 150 dollars at 1.25 dollars a euro
+        assert by_day[date(2025, 2, 4)].metrics.value == Dezimal(120)
+        assert by_day[date(2025, 2, 4)].metrics.gain == Dezimal(20)
+        assert by_day[date(2025, 2, 4)].metrics.net_contributions == Dezimal(100)
+        assert not by_day[date(2025, 2, 4)].estimated
+        crypto.get_closes.assert_awaited_once()
+        assert crypto.get_closes.await_args.args[:2] == (
+            {"COINGECKO": "bitcoin"},
+            date(2025, 2, 3),
+        )
+
+    @pytest.mark.asyncio
+    async def test_coin_closes_are_only_asked_for_the_days_not_cached(self):
+        storage = AsyncMock()
+        storage.get_history.return_value = [
+            InstrumentPricePoint(date=day, price=Dezimal(150), currency="USD")
+            for day in _days(date(2025, 2, 3), date(2025, 2, 10))
+        ]
+        storage.get_empty_gap_days.return_value = set()
+        use_case, crypto = self._crypto_use_case(storage)
+
+        await use_case.execute(_query())
+
+        storage.get_history.assert_awaited()
+        assert storage.get_history.await_args.args[0] == "CRYPTO:COINGECKO:bitcoin"
+        assert crypto.get_closes.await_args.args[1] == date(2025, 2, 11)
+        stored = storage.upsert.await_args
+        assert stored.args[0] == "CRYPTO:COINGECKO:bitcoin"
+        assert stored.kwargs["source"] == "defillama"
+
+    @pytest.mark.asyncio
+    async def test_coins_without_a_price_provider_stay_at_cost(self):
+        use_case, _ = _build([], [_flow(date(2025, 2, 3), TxType.BUY, "100", "1")])
+
+        result = await use_case.execute(_query())
+
+        by_day = {point.date: point for point in result.points}
+        assert by_day[date(2025, 2, 4)].metrics.value == Dezimal(100)
+        assert by_day[date(2025, 2, 4)].estimated
+
     @pytest.mark.asyncio
     async def test_transactions_only_entity_shows_history_and_realized_gain(self):
         buy_day = date(2024, 11, 1)

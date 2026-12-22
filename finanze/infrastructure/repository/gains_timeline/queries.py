@@ -408,6 +408,13 @@ class GainsTimelineQueries(str, Enum):
           )
     """
 
+    GET_CRYPTO_EXTERNAL_IDS = f"""
+        SELECT DISTINCT {crypto_key("p.contract_address", "p.symbol", "p.name")} AS asset_key,
+               a.external_ids
+        FROM crypto_currency_positions p
+            JOIN crypto_assets a ON a.id = p.crypto_asset_id
+    """
+
     GET_DATA_VERSION = """
         SELECT value
         FROM sys_config

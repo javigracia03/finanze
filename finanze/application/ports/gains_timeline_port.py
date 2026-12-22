@@ -40,5 +40,10 @@ class GainsTimelinePort(metaclass=abc.ABCMeta):
         raise NotImplementedError
 
     @abc.abstractmethod
+    async def get_crypto_external_ids(self) -> dict[str, dict[str, str]]:
+        """The ids that price providers give each coin, by its asset key."""
+        raise NotImplementedError
+
+    @abc.abstractmethod
     async def get_data_version(self) -> str:
         raise NotImplementedError

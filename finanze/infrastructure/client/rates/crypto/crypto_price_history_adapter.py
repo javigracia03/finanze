@@ -64,3 +64,23 @@ class CryptoPriceHistoryAdapter(CryptoPriceHistoryProvider):
                 )
                 return None
         return first
+
+    async def get_closes(
+        self, external_ids: dict[str, str], from_date: date, to_date: date
+    ) -> list[CryptoDailyClose]:
+        failed = False
+        for client in self._clients:
+            get_closes = getattr(client, "get_closes", None)
+            if get_closes is None:
+                continue
+            try:
+                closes = await get_closes(external_ids, from_date, to_date)
+            except InstrumentProviderUnavailable as e:
+                failed = True
+                self._log.warning("A crypto price provider failed: %s", e)
+                continue
+            if closes:
+                return closes
+        if failed:
+            raise InstrumentProviderUnavailable("No crypto price provider answered")
+        return []

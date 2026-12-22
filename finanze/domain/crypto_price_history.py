@@ -8,6 +8,8 @@ CRYPTO_HISTORY_CURRENCY = "USD"
 CRYPTO_PRICE_AGREEMENT = Dezimal("0.05")
 # a close takes a while to be published once the day ends
 CLOSE_SETTLE_TIME = timedelta(hours=1)
+# after the source of a cached price that is not a close
+APPROXIMATE_CLOSE = "approximate"
 
 
 @dataclass(frozen=True)
@@ -19,6 +21,13 @@ class CryptoDailyClose:
     source: str
     # the provider only knows a price of that day, not its close
     approximate: bool = False
+
+
+def cached_source(close: CryptoDailyClose) -> str:
+    """The source a close is cached with, which tells a price of the day apart."""
+    if close.approximate:
+        return f"{close.source}:{APPROXIMATE_CLOSE}"
+    return close.source
 
 
 def closes_at(day: date) -> datetime:

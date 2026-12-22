@@ -107,6 +107,68 @@ class TestDefiLlama:
         assert not client.covers({"COINMARKETCAP": "1"}, DAY, date(2026, 1, 1))
 
 
+class TestDefiLlamaCloses:
+    def _chart(self, *points, coin="coingecko:bitcoin"):
+        return {
+            "coins": {
+                coin: {
+                    "symbol": "BTC",
+                    "prices": [
+                        {"timestamp": stamp, "price": price} for stamp, price in points
+                    ],
+                }
+            }
+        }
+
+    @pytest.mark.asyncio
+    async def test_each_price_is_the_close_of_the_day_before_it(self, monkeypatch):
+        get = _answer(
+            monkeypatch,
+            defillama_client,
+            self._chart(
+                (_stamp(2021, 1, 2, 0, 1), 29234.6),
+                (_stamp(2021, 1, 3, 0, 2), 32127.2),
+                # too far from any close to be one
+                (_stamp(2021, 1, 3, 18), 33000),
+            ),
+        )
+
+        closes = await DefiLlamaClient().get_closes(
+            BITCOIN, date(2021, 1, 1), date(2021, 1, 2)
+        )
+
+        assert closes == [
+            CryptoDailyClose(date(2021, 1, 1), D("29234.6"), "defillama"),
+            CryptoDailyClose(date(2021, 1, 2), D("32127.2"), "defillama"),
+        ]
+        assert get.await_args.args[0].endswith("/chart/coingecko:bitcoin")
+        assert get.await_args.kwargs["params"]["start"] == _stamp(2021, 1, 2)
+        assert get.await_args.kwargs["params"]["span"] == 2
+
+    @pytest.mark.asyncio
+    async def test_a_long_range_is_asked_a_year_at_a_time(self, monkeypatch):
+        get = _answer(monkeypatch, defillama_client, self._chart())
+
+        await DefiLlamaClient().get_closes(BITCOIN, date(2024, 1, 1), date(2025, 6, 30))
+
+        spans = [call.kwargs["params"]["span"] for call in get.await_args_list]
+        assert spans == [365, 182]
+
+    @pytest.mark.asyncio
+    async def test_a_failure_is_told_apart_from_not_knowing(self, monkeypatch):
+        _answer(monkeypatch, defillama_client, status=502)
+
+        with pytest.raises(InstrumentProviderUnavailable):
+            await DefiLlamaClient().get_closes(BITCOIN, DAY, DAY)
+
+    @pytest.mark.asyncio
+    async def test_a_coin_it_cannot_name_is_not_asked(self, monkeypatch):
+        get = _answer(monkeypatch, defillama_client, self._chart())
+
+        assert await DefiLlamaClient().get_closes({}, DAY, DAY) == []
+        get.assert_not_awaited()
+
+
 class TestCoinGecko:
     @pytest.mark.asyncio
     async def test_the_history_of_a_date_is_the_close_before_it(self, monkeypatch):
@@ -174,6 +236,34 @@ class _Client:
 
 
 DOWN = InstrumentProviderUnavailable("down")
+
+
+class _RangeClient(_Client):
+    async def get_closes(self, external_ids, from_date, to_date):
+        if isinstance(self._answer, Exception):
+            raise self._answer
+        if self._answer is None:
+            return []
+        return [CryptoDailyClose(from_date, D(self._answer), f"source {self._answer}")]
+
+
+class TestAskingForRanges:
+    @pytest.mark.asyncio
+    async def test_takes_the_first_provider_that_knows_the_range(self):
+        adapter = CryptoPriceHistoryAdapter(
+            [_Client("1"), _RangeClient(DOWN), _RangeClient(None), _RangeClient("7")]
+        )
+
+        closes = await adapter.get_closes(BITCOIN, DAY, DAY)
+
+        assert closes == [CryptoDailyClose(DAY, D("7"), "source 7")]
+
+    @pytest.mark.asyncio
+    async def test_learns_nothing_when_every_provider_failed(self):
+        adapter = CryptoPriceHistoryAdapter([_RangeClient(None), _RangeClient(DOWN)])
+
+        with pytest.raises(InstrumentProviderUnavailable):
+            await adapter.get_closes(BITCOIN, DAY, DAY)
 
 
 class TestAskingEveryProvider:
