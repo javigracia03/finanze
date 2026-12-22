@@ -3916,6 +3916,75 @@ class TestGetGainsTimelineReplay:
         assert by_day[buy_day].estimated
 
     @pytest.mark.asyncio
+    async def test_coins_moved_to_another_exchange_are_not_a_withdrawal(self):
+        buy_day = date(2025, 1, 6)
+        move_day = date(2025, 3, 3)
+        seen_day = date(2025, 3, 10)
+
+        def coin_flow(holder, day, ttype, amount, quantity):
+            return GainsFlow(
+                holder=holder,
+                product_type=ProductType.CRYPTO,
+                asset_key="BTC",
+                moment=datetime(day.year, day.month, day.day, 12),
+                amount=Dezimal(amount),
+                currency="EUR",
+                quantity=Dezimal(quantity),
+                transaction_type=ttype,
+            )
+
+        use_case, _ = _build(
+            [
+                AssetSnapshot(
+                    holder="bitvavo",
+                    moment=datetime(seen_day.year, seen_day.month, seen_day.day, 12),
+                    valuations=[_valuation("0.0199", "1200")],
+                )
+            ],
+            [
+                coin_flow("binance", buy_day, TxType.BUY, "1000", "0.02"),
+                # the exchange values the withdrawal, the receiving one does not
+                coin_flow("binance", move_day, TxType.TRANSFER_OUT, "1300", "0.02"),
+                coin_flow("bitvavo", move_day, TxType.TRANSFER_IN, "0", "0.0199"),
+            ],
+        )
+
+        result = await use_case.execute(_query())
+
+        metrics = result.points[-1].metrics
+        assert metrics.value == Dezimal(1200)
+        assert metrics.net_contributions == Dezimal(1000)
+        assert metrics.gain == Dezimal(200)
+
+    def test_custody_moves_pair_with_the_closest_quantity_sent(self):
+        move_day = datetime(2026, 8, 26, 12)
+
+        def coin_flow(holder, ttype, amount, quantity):
+            return GainsFlow(
+                holder=holder,
+                product_type=ProductType.CRYPTO,
+                asset_key="BTC",
+                moment=move_day,
+                amount=Dezimal(amount),
+                currency="EUR",
+                quantity=Dezimal(quantity),
+                transaction_type=ttype,
+            )
+
+        small_out = coin_flow("binance", TxType.TRANSFER_OUT, "33.9", "0.0005")
+        large_out = coin_flow("binance", TxType.TRANSFER_OUT, "1512.71", "0.02231228")
+        # a fixed network fee takes 4% of the small withdrawal
+        small_in = coin_flow("bitvavo", TxType.TRANSFER_IN, "0", "0.00048")
+        large_in = coin_flow("bitvavo", TxType.TRANSFER_IN, "0", "0.02229228")
+        unrelated_in = coin_flow("ledger", TxType.TRANSFER_IN, "0", "0.01")
+
+        pairs = GetGainsTimelineImpl._replay_transfer_pairs(
+            [large_out, small_out, large_in, small_in, unrelated_in]
+        )
+
+        assert pairs == {id(large_in): large_out, id(small_in): small_out}
+
+    @pytest.mark.asyncio
     async def test_unmatched_custody_transfer_is_valued_at_market(self):
         from domain.instrument_history import InstrumentPricePoint
 

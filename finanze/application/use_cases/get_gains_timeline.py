@@ -136,6 +136,9 @@ _CUSTODY_TRANSFER_TYPES = {
     TxType.TRANSFER_IN,
     TxType.TRANSFER_OUT,
 }
+# share of a custody move that may be lost on the way, mostly network fees,
+# which on small coin withdrawals reach a few percent
+_CUSTODY_MAX_QUANTITY_LOSS = Dezimal("0.05")
 _AssetIdentity = tuple[str, ProductType, str, str, str, str, str]
 _InstrumentKey = tuple[ProductType, str]
 # the same instrument held in two currencies is priced from two listings
@@ -5296,31 +5299,70 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 else 7
             )
             best: Optional[GainsFlow] = None
-            best_gap: Optional[int] = None
+            best_rank: Optional[tuple[Dezimal, int]] = None
             for outgoing in outgoing_flows:
                 if id(outgoing) in used:
                     continue
                 if (
-                    outgoing.holder != incoming.holder
-                    or outgoing.product_type != incoming.product_type
+                    outgoing.product_type != incoming.product_type
                     or outgoing.currency != incoming.currency
                     or outgoing.wallet_id != incoming.wallet_id
-                    or outgoing.asset_key == incoming.asset_key
                 ):
                     continue
                 gap = abs((incoming.moment.date() - outgoing.moment.date()).days)
                 if gap > max_days:
                     continue
-                delta = abs(outgoing.amount - incoming.amount)
-                reference = max(abs(outgoing.amount), abs(incoming.amount), Dezimal(1))
-                if delta / reference > Dezimal("0.02"):
+                if cls._is_custody_move(outgoing, incoming):
+                    rank = (cls._custody_quantity_loss(outgoing, incoming), gap)
+                elif (
+                    outgoing.holder == incoming.holder
+                    and outgoing.asset_key != incoming.asset_key
+                    and cls._amounts_match(outgoing, incoming)
+                ):
+                    rank = (Dezimal(0), gap)
+                else:
                     continue
-                if best_gap is None or gap < best_gap:
-                    best, best_gap = outgoing, gap
+                if best_rank is None or rank < best_rank:
+                    best, best_rank = outgoing, rank
             if best is not None:
                 used.add(id(best))
                 pairs[id(incoming)] = best
         return pairs
+
+    @staticmethod
+    def _amounts_match(outgoing: GainsFlow, incoming: GainsFlow) -> bool:
+        delta = abs(outgoing.amount - incoming.amount)
+        reference = max(abs(outgoing.amount), abs(incoming.amount), Dezimal(1))
+        return delta / reference <= Dezimal("0.02")
+
+    @classmethod
+    def _is_custody_move(cls, outgoing: GainsFlow, incoming: GainsFlow) -> bool:
+        """The same holding leaving one custodian and reaching another, such as
+        coins withdrawn from an exchange to another. Only the quantity tells
+        them apart: the receiving side often reports no amount."""
+        if (
+            outgoing.transaction_type != TxType.TRANSFER_OUT
+            or incoming.transaction_type != TxType.TRANSFER_IN
+            or outgoing.holder == incoming.holder
+            or outgoing.asset_key != incoming.asset_key
+        ):
+            return False
+        loss = cls._custody_quantity_loss(outgoing, incoming)
+        return loss is not None and loss <= _CUSTODY_MAX_QUANTITY_LOSS
+
+    @staticmethod
+    def _custody_quantity_loss(
+        outgoing: GainsFlow, incoming: GainsFlow
+    ) -> Optional[Dezimal]:
+        # the network fee is taken from what is sent, so less arrives
+        if (
+            outgoing.quantity is None
+            or incoming.quantity is None
+            or outgoing.quantity <= 0
+            or incoming.quantity > outgoing.quantity
+        ):
+            return None
+        return (outgoing.quantity - incoming.quantity) / outgoing.quantity
 
     @staticmethod
     def _internal_transfer_flow_ids(transfer_pairs: dict[int, GainsFlow]) -> set[int]:
