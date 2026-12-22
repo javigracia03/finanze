@@ -268,6 +268,9 @@ from infrastructure.repository.db.versions.v0.v13.v0130_2_commodity_purchase_dat
 from infrastructure.repository.db.versions.v0.v13.v0130_3_bitvavo import (
     V01303Bitvavo,
 )
+from infrastructure.repository.db.versions.v0.v13.v0130_4_clear_instrument_negative_cache import (
+    V01304ClearInstrumentNegativeCache,
+)
 
 versions = [
     V0Genesis(),
@@ -369,6 +372,7 @@ versions = [
     V01301InvestmentGoals(),
     V01302CommodityPurchaseDate(),
     V01303Bitvavo(),
+    V01304ClearInstrumentNegativeCache(),
 ]
 
 

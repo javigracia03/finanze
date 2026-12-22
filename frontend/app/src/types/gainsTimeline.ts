@@ -67,7 +67,7 @@ export interface GainsTimeline {
   quality: GainsQuality
   basis_status: GainsBasisStatus
   xirr: number | null
-  annualized_xirr: number | null
+  cumulative_xirr: number | null
   opening_value: number | null
   warnings: GainsWarning[]
   not_applicable_reasons: GainsNotApplicableReason[]

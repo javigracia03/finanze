@@ -156,13 +156,13 @@ class TestTheCache:
 
         assert len(provider.calls) == 1
         assert provider.calls[0][1:] == (date(2025, 3, 7), TODAY)
-        assert "STOCK_ETF:" + ISIN in storage.points
+        assert f"STOCK_ETF:{ISIN}:EUR" in storage.points
 
     @pytest.mark.asyncio
     async def test_reads_what_the_gains_timeline_cached(self):
         storage = MemoryPriceHistory()
         await storage.upsert(
-            InstrumentHistoryLoader.price_key(ProductType.STOCK_ETF, ISIN),
+            InstrumentHistoryLoader.price_key(ProductType.STOCK_ETF, ISIN, "EUR"),
             _closes(end=date(2025, 6, 1)),
             "justetf",
         )
@@ -292,7 +292,7 @@ class TestCurrency:
     async def test_closes_of_unknown_origin_say_nothing(self):
         storage = MemoryPriceHistory()
         await storage.upsert(
-            InstrumentHistoryLoader.price_key(ProductType.STOCK_ETF, ISIN),
+            InstrumentHistoryLoader.price_key(ProductType.STOCK_ETF, ISIN, "EUR"),
             _closes(end=date(2025, 6, 1)),
             "unknown",
         )

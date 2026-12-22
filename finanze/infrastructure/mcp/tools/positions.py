@@ -116,7 +116,7 @@ def register(registry: ToolRegistry, ucs: McpUseCases):
             bool, Field(description="Include per asset metrics in each point.")
         ] = False,
     ):
-        """Get investment performance over time: value, cost basis, net contributions, net return flows (money in and out as the return counts it), gain, period return and index per point, plus XIRR and data quality warnings."""
+        """Get investment performance over time: value, cost basis, net contributions, net return flows (money in and out as the return counts it), gain, period return and index per point, plus XIRR (yearly rate) and cumulative XIRR (that rate compounded over the period, not a yearly figure) and data quality warnings."""
         base_currency = await resolve_currency(ucs, currency)
         timeline = await ucs.get_gains_timeline.execute(
             GainsTimelineQuery(
@@ -140,7 +140,7 @@ def register(registry: ToolRegistry, ucs: McpUseCases):
             "quality": timeline.quality,
             "basis_status": timeline.basis_status,
             "xirr": timeline.xirr,
-            "annualized_xirr": timeline.annualized_xirr,
+            "cumulative_xirr": timeline.cumulative_xirr,
             "opening_value": timeline.opening_value,
             "warnings": timeline.warnings,
             "not_applicable_reasons": timeline.not_applicable_reasons,

@@ -59,7 +59,8 @@ class GainsTimelineQueries(str, Enum):
              NULL AS purchase_date,
              NULL AS piece_row_id,
              NULL AS piece_key,
-             NULL AS cost_currency
+             NULL AS cost_currency,
+             NULLIF(ticker, '') AS ticker
         FROM stock_positions
         UNION ALL
          SELECT f.global_position_id,
@@ -85,7 +86,8 @@ class GainsTimelineQueries(str, Enum):
              NULL AS purchase_date,
              NULL AS piece_row_id,
              NULL AS piece_key,
-             NULL AS cost_currency
+             NULL AS cost_currency,
+             NULL AS ticker
          FROM fund_positions f
              LEFT JOIN fund_portfolios p ON p.id = f.portfolio_id
         UNION ALL
@@ -112,7 +114,8 @@ class GainsTimelineQueries(str, Enum):
              NULL AS purchase_date,
              NULL AS piece_row_id,
              NULL AS piece_key,
-             i.currency AS cost_currency
+             i.currency AS cost_currency,
+             NULL AS ticker
         FROM crypto_currency_positions p
             LEFT JOIN crypto_currency_initial_investments i
                 ON p.id = i.crypto_currency_position
@@ -140,7 +143,8 @@ class GainsTimelineQueries(str, Enum):
              purchase_date,
              id AS piece_row_id,
              piece_key,
-             NULL AS cost_currency
+             NULL AS cost_currency,
+             NULL AS ticker
         FROM commodity_positions
         UNION ALL
         SELECT global_position_id,
@@ -166,7 +170,8 @@ class GainsTimelineQueries(str, Enum):
              NULL AS purchase_date,
              NULL AS piece_row_id,
              NULL AS piece_key,
-             NULL AS cost_currency
+             NULL AS cost_currency,
+             NULL AS ticker
         FROM deposit_positions
         UNION ALL
         SELECT global_position_id,
@@ -192,7 +197,8 @@ class GainsTimelineQueries(str, Enum):
              NULL AS purchase_date,
              NULL AS piece_row_id,
              NULL AS piece_key,
-             NULL AS cost_currency
+             NULL AS cost_currency,
+             NULL AS ticker
         FROM factoring_positions
         UNION ALL
         SELECT global_position_id,
@@ -218,7 +224,8 @@ class GainsTimelineQueries(str, Enum):
              NULL AS purchase_date,
              NULL AS piece_row_id,
              NULL AS piece_key,
-             NULL AS cost_currency
+             NULL AS cost_currency,
+             NULL AS ticker
         FROM real_estate_cf_positions
     """
 
@@ -230,6 +237,7 @@ class GainsTimelineQueries(str, Enum):
                it.type,
                it.date,
                it.name AS asset_name,
+               NULLIF(it.ticker, '') AS ticker,
                it.amount,
                it.price,
                it.currency,
@@ -398,6 +406,13 @@ class GainsTimelineQueries(str, Enum):
                     OR it.ref LIKE 'manual-settlement-%'
                 )
           )
+    """
+
+    GET_CRYPTO_EXTERNAL_IDS = f"""
+        SELECT DISTINCT {crypto_key("p.contract_address", "p.symbol", "p.name")} AS asset_key,
+               a.external_ids
+        FROM crypto_currency_positions p
+            JOIN crypto_assets a ON a.id = p.crypto_asset_id
     """
 
     GET_DATA_VERSION = """

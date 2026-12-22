@@ -134,7 +134,7 @@ async def gains_timeline(get_gains_timeline_uc: GetGainsTimeline):
             "quality": result.quality.value,
             "basis_status": result.basis_status.value,
             "xirr": result.xirr,
-            "annualized_xirr": result.annualized_xirr,
+            "cumulative_xirr": result.cumulative_xirr,
             "opening_value": result.opening_value,
             "observed_until": (
                 result.observed_until.isoformat() if result.observed_until else None

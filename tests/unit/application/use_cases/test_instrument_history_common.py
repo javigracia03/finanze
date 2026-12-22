@@ -46,6 +46,14 @@ class TestRequests:
         assert request_for("N5138", InstrumentType.MUTUAL_FUND).ticker == "N5138"
         assert request_for("My Fund", InstrumentType.MUTUAL_FUND).ticker == "My Fund"
 
+    def test_isin_requests_carry_the_broker_ticker(self):
+        request = InstrumentHistoryLoader.request_for(
+            "CA11777Q2099", InstrumentType.STOCK, "B2GOLD", "USD", "BTG US"
+        )
+
+        assert request.isin == "CA11777Q2099"
+        assert request.ticker == "BTG US"
+
     def test_keys_follow_the_gains_timeline(self):
         assert KEY == "STOCK_ETF:IE00B4L5Y983"
 

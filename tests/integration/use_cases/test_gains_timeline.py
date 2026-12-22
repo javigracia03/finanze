@@ -69,7 +69,11 @@ _SCHEMA = """
     CREATE TABLE crypto_currency_positions (
         id CHAR(36) PRIMARY KEY, global_position_id CHAR(36), name TEXT,
         symbol TEXT, amount TEXT, type TEXT, market_value TEXT, currency CHAR(3),
-        contract_address TEXT, wallet_id CHAR(36)
+        contract_address TEXT, wallet_id CHAR(36), crypto_asset_id CHAR(36)
+    );
+    CREATE TABLE crypto_assets (
+        id CHAR(36) PRIMARY KEY, name TEXT, symbol TEXT, icon_urls TEXT,
+        external_ids TEXT NOT NULL
     );
     CREATE TABLE crypto_currency_initial_investments (
         id CHAR(36) PRIMARY KEY, crypto_currency_position CHAR(36), currency CHAR(3),
@@ -330,6 +334,29 @@ class TestGainsTimelineRepositoryIntegration:
         assert metrics.period_return == Dezimal("0.086956521739130434782608696")
         assert metrics.index == Dezimal("108.6956521739130434782608696")
         assert await repository.get_data_version() == "version-1"
+
+    @pytest.mark.asyncio
+    async def test_reads_the_price_provider_ids_of_each_held_coin(self, setup):
+        repository, conn = setup
+        position = _insert_position(conn, uuid4(), "2025-01-01")
+        asset_id = str(uuid4())
+        conn.execute(
+            "INSERT INTO crypto_assets (id, name, symbol, icon_urls, external_ids) "
+            "VALUES (?, 'Bitcoin', 'BTC', '[]', '{\"COINGECKO\": \"bitcoin\"}')",
+            (asset_id,),
+        )
+        for symbol, crypto_asset_id in (("btc", asset_id), ("XYZ", None)):
+            conn.execute(
+                "INSERT INTO crypto_currency_positions "
+                "(id, global_position_id, name, symbol, amount, type, market_value, currency, contract_address, crypto_asset_id) "
+                "VALUES (?, ?, 'Coin', ?, '1', 'COIN', '100', 'EUR', NULL, ?)",
+                (str(uuid4()), position, symbol, crypto_asset_id),
+            )
+        conn.commit()
+
+        assert await repository.get_crypto_external_ids() == {
+            "BTC": {"COINGECKO": "bitcoin"}
+        }
 
     @pytest.mark.asyncio
     async def test_snapshots_mode_uses_stored_cost_basis_without_flows(self, setup):

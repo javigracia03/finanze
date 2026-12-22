@@ -168,6 +168,7 @@ class AssetValuation:
     # saved before the commodity cutoff: priced from the metal history on
     # every day it is held, also after the cutoff until the next save
     priced_from_history: bool = False
+    ticker: Optional[str] = None
 
 
 @dataclass
@@ -202,6 +203,7 @@ class GainsFlow:
     related_portfolios: list[str] = field(default_factory=list)
     entity_id: Optional[str] = None
     source: Optional[DataSource] = None
+    ticker: Optional[str] = None
 
 
 @dataclass
@@ -254,8 +256,9 @@ class GainsTimeline:
     basis: GainsBasis = GainsBasis.NET_CONTRIBUTIONS
     quality: GainsQuality = GainsQuality.COMPLETE
     basis_status: GainsBasisStatus = GainsBasisStatus.NOT_APPLICABLE
+    # money-weighted return a year, and that rate compounded over the period
     xirr: Optional[Dezimal] = None
-    annualized_xirr: Optional[Dezimal] = None
+    cumulative_xirr: Optional[Dezimal] = None
     opening_value: Optional[Dezimal] = None
     warnings: list[GainsWarning] = field(default_factory=list)
     not_applicable_reasons: list[GainsNotApplicableReason] = field(default_factory=list)
