@@ -526,6 +526,27 @@ class MyInvestorAPIV2Client:
             )
         )["payload"]["data"]
 
+    async def start_sms_signature(self, signature_request_id: str) -> str:
+        return (
+            await self._post_request(
+                f"/signature/api/v3/signature/{signature_request_id}?method=OTP_SMS"
+            )
+        )["payload"]["data"]["signatureId"]
+
+    async def validate_sms_signature(
+        self, signature_request_id: str, signature_id: str, code: str
+    ) -> Optional[str]:
+        response = await self._post_request(
+            f"/signature/api/v3/signature/{signature_request_id}/validate/{signature_id}",
+            body={"code": code},
+            raw=True,
+        )
+        if not response.ok:
+            return None
+        return (
+            ((await response.json()).get("payload") or {}).get("data", {}).get("status")
+        )
+
     async def get_signature(self, signature_request_id: str) -> dict:
         return (
             await self._get_request(
