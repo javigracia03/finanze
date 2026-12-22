@@ -168,6 +168,7 @@ class AssetValuation:
     # saved before the commodity cutoff: priced from the metal history on
     # every day it is held, also after the cutoff until the next save
     priced_from_history: bool = False
+    ticker: Optional[str] = None
 
 
 @dataclass
@@ -202,6 +203,7 @@ class GainsFlow:
     related_portfolios: list[str] = field(default_factory=list)
     entity_id: Optional[str] = None
     source: Optional[DataSource] = None
+    ticker: Optional[str] = None
 
 
 @dataclass

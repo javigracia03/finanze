@@ -146,6 +146,7 @@ class GainsTimelineSQLRepository(GainsTimelinePort):
                 name=row["asset_name"] or None,
                 entity_id=row["entity_id"],
                 source=DataSource(row["source"]),
+                ticker=row["ticker"],
             )
             for row in rows
             if (asset_key := self._flow_asset_key(row, deposit_terms))
@@ -417,6 +418,7 @@ class GainsTimelineSQLRepository(GainsTimelinePort):
                     else None,
                     wallet_id=wallet_id,
                     lots=self._commodity_lots(row),
+                    ticker=row["ticker"],
                 )
             )
         return {

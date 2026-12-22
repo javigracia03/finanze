@@ -57,6 +57,7 @@ class InstrumentHistoryLoader:
         instrument_type: InstrumentType,
         name: Optional[str] = None,
         currency: Optional[str] = None,
+        ticker: Optional[str] = None,
     ) -> InstrumentDataRequest:
         looks_like_isin = (
             len(asset_key) == 12
@@ -66,7 +67,11 @@ class InstrumentHistoryLoader:
         )
         if looks_like_isin:
             return InstrumentDataRequest(
-                type=instrument_type, isin=asset_key, name=name, currency=currency
+                type=instrument_type,
+                isin=asset_key,
+                name=name,
+                ticker=ticker,
+                currency=currency,
             )
         return InstrumentDataRequest(
             type=instrument_type, ticker=asset_key, name=name, currency=currency
