@@ -1151,6 +1151,66 @@ async def test_old_txs_signature_unlocks_older_movements(monkeypatch):
     assert await fetcher.request_old_txs_code() is None
 
 
+async def _requested_old_txs_sms_fetcher():
+    fetcher = MyInvestorFetcherV2()
+    fetcher._client = MagicMock()
+    fetcher._client.get_account_movements = AsyncMock(
+        return_value={
+            **_signature_pending("old-request"),
+            "pendingSignatureMethods": [["OTP_SMS"]],
+        }
+    )
+    fetcher._client.start_sms_signature = AsyncMock(return_value="sms-signature")
+    fetcher._client.validate_sms_signature = AsyncMock(return_value="COMPLETE")
+    fetcher._old_txs_cursors = [
+        myinvestor_module._OldTxsCursor(
+            account=SIGNED_ACCOUNT,
+            related_security_account_id=None,
+            from_date=date.today() - timedelta(days=300),
+            to_date=date.today() - timedelta(days=61),
+        )
+    ]
+    requested = await fetcher.request_old_txs_code()
+    return fetcher, requested
+
+
+@pytest.mark.asyncio
+async def test_old_txs_signed_by_sms_code_when_the_app_is_not_offered():
+    fetcher, requested = await _requested_old_txs_sms_fetcher()
+
+    assert requested.code == LoginResultCode.CODE_REQUESTED
+    assert requested.confirmation_type is None
+    assert requested.process_id == "old-request"
+    assert requested.details == {"pinLength": 6, "pinChannel": "SMS"}
+    fetcher._client.start_sms_signature.assert_awaited_once_with("old-request")
+
+    confirmed = await fetcher.confirm_old_txs_code(
+        TwoFactor(process_id="old-request", code="123456")
+    )
+
+    assert confirmed.code == LoginResultCode.CREATED
+    fetcher._client.validate_sms_signature.assert_awaited_once_with(
+        "old-request", "sms-signature", "123456"
+    )
+    assert fetcher._signed_request_id == "old-request"
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_sms_code_can_be_entered_again():
+    fetcher, _ = await _requested_old_txs_sms_fetcher()
+    fetcher._client.validate_sms_signature = AsyncMock(side_effect=[None, "COMPLETE"])
+
+    wrong = await fetcher.confirm_old_txs_code(
+        TwoFactor(process_id="old-request", code="000000")
+    )
+    right = await fetcher.confirm_old_txs_code(
+        TwoFactor(process_id="old-request", code="123456")
+    )
+
+    assert wrong.code == LoginResultCode.INVALID_CODE
+    assert right.code == LoginResultCode.CREATED
+
+
 @pytest.mark.asyncio
 async def test_movement_without_operation_class_is_generic():
     tx_date = date.today() - timedelta(days=3)
