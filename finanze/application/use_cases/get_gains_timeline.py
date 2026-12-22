@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -597,6 +597,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 self._restate_flows(flows, valued_in, converter)
                 self._inherit_transfer_portfolios(flows)
                 self._apply_asset_continuations(flows)
+                self._apply_reported_continuations(flows, snapshots)
                 history_by_key = await self._load_replay_history(
                     query,
                     snapshots,
@@ -4448,16 +4449,18 @@ class GetGainsTimelineImpl(GetGainsTimeline):
     def _broker_tickers(
         flows: list[GainsFlow], snapshots: list[AssetSnapshot]
     ) -> dict[tuple[str, str], str]:
+        # the reported ticker comes first: older trades may carry one the
+        # instrument no longer trades under
         tickers: dict[tuple[str, str], str] = {}
-        for flow in flows:
-            if flow.product_type == ProductType.STOCK_ETF and flow.ticker:
-                tickers.setdefault((flow.asset_key, flow.currency), flow.ticker)
         for snapshot in snapshots:
             for valuation in snapshot.valuations:
                 if valuation.product_type == ProductType.STOCK_ETF and valuation.ticker:
                     tickers.setdefault(
                         (valuation.asset_key, valuation.currency), valuation.ticker
                     )
+        for flow in flows:
+            if flow.product_type == ProductType.STOCK_ETF and flow.ticker:
+                tickers.setdefault((flow.asset_key, flow.currency), flow.ticker)
         return tickers
 
     def _net_quantity_is_zero(self, flows) -> bool:
@@ -5404,6 +5407,86 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     if ratio != 1 and flow.quantity is not None:
                         flow.quantity = flow.quantity * ratio
                 carried = old_flows
+
+    @classmethod
+    def _apply_reported_continuations(
+        cls, flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> None:
+        """Carry the trades of a stock onto the ISIN its holding is reported
+        under after the issuer changed it, as Barrick Gold did when it became
+        Barrick Mining.
+
+        Neither the trades nor the new name tell it: the old ISIN is still held
+        by its trades but never reported, and the new one is reported with the
+        same quantity but never traded. Only a unique match is carried over.
+        """
+        orphans = cls._unreported_stock_holdings(flows, snapshots)
+        newcomers = cls._untraded_stock_holdings(flows, snapshots)
+        matches: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+        for (holder, currency, old_key), quantity in orphans.items():
+            for new_key, reported in newcomers.get((holder, currency), {}).items():
+                if reported == quantity:
+                    matches[(holder, currency, old_key)].append(new_key)
+        claimed = Counter(
+            (holder, currency, keys[0])
+            for (holder, currency, _), keys in matches.items()
+            if len(keys) == 1
+        )
+        renames = {
+            (holder, currency, old_key): keys[0]
+            for (holder, currency, old_key), keys in matches.items()
+            if len(keys) == 1 and claimed[(holder, currency, keys[0])] == 1
+        }
+        for flow in flows:
+            new_key = renames.get((flow.holder, flow.currency, flow.asset_key))
+            if new_key is not None and flow.product_type == ProductType.STOCK_ETF:
+                flow.asset_key = new_key
+
+    @classmethod
+    def _unreported_stock_holdings(
+        cls, flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> dict[tuple[str, str, str], Dezimal]:
+        reported = {
+            (snapshot.holder, valuation.asset_key)
+            for snapshot in snapshots
+            for valuation in snapshot.valuations
+        }
+        traded: dict[tuple[str, str, str], list[GainsFlow]] = defaultdict(list)
+        for flow in flows:
+            if flow.product_type == ProductType.STOCK_ETF:
+                traded[(flow.holder, flow.currency, flow.asset_key)].append(flow)
+        held: dict[tuple[str, str, str], Dezimal] = {}
+        for (holder, currency, asset_key), asset_flows in traded.items():
+            if (holder, asset_key) in reported:
+                continue
+            inflow, outflow = cls._position_quantity_totals(asset_flows)
+            if inflow is not None and inflow - outflow > 0:
+                held[(holder, currency, asset_key)] = inflow - outflow
+        return held
+
+    @staticmethod
+    def _untraded_stock_holdings(
+        flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> dict[tuple[str, str], dict[str, Dezimal]]:
+        traded = {(flow.holder, flow.asset_key) for flow in flows}
+        latest: dict[str, AssetSnapshot] = {}
+        for snapshot in snapshots:
+            current = latest.get(snapshot.holder)
+            if current is None or snapshot.moment > current.moment:
+                latest[snapshot.holder] = snapshot
+        held: dict[tuple[str, str], dict[str, Dezimal]] = defaultdict(dict)
+        for holder, snapshot in latest.items():
+            for valuation in snapshot.valuations:
+                if (
+                    valuation.product_type == ProductType.STOCK_ETF
+                    and (holder, valuation.asset_key) not in traded
+                    and valuation.quantity is not None
+                    and valuation.quantity > 0
+                ):
+                    held[(holder, valuation.currency)][valuation.asset_key] = (
+                        valuation.quantity
+                    )
+        return held
 
     @classmethod
     def _orphan_income_flow_ids(
