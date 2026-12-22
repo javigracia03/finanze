@@ -111,6 +111,13 @@ def _build(
     )
 
 
+def _days(from_date, to_date):
+    return [
+        from_date + timedelta(days=offset)
+        for offset in range((to_date - from_date).days + 1)
+    ]
+
+
 def _query():
     return GainsTimelineQuery(
         assets=[GainsAssetFilter(product_type=ProductType.CRYPTO)],
@@ -2480,6 +2487,95 @@ class TestGetGainsTimeline:
 
 
 class TestGetGainsTimelineReplay:
+    @staticmethod
+    def _crypto_use_case(storage=None, closes_in_dollars="150"):
+        from domain.crypto_price_history import CryptoDailyClose
+
+        port = AsyncMock(spec=GainsTimelinePort)
+        port.get_data_version.return_value = "1"
+        port.get_asset_snapshots.return_value = []
+        port.get_flows.return_value = [
+            _flow(date(2025, 2, 3), TxType.BUY, "100", quantity="1")
+        ]
+        port.get_settlements.return_value = []
+        port.get_crypto_external_ids.return_value = {"BTC": {"COINGECKO": "bitcoin"}}
+        exchange = AsyncMock()
+        exchange.get.return_value = {"EUR": {"USD": Dezimal("1.25")}}
+        entity = AsyncMock()
+        entity.get_disabled_entities.return_value = []
+        metal = AsyncMock()
+        metal.get_price_history.return_value = None
+        fx = AsyncMock()
+        fx.get_historic_rates.return_value = (
+            TestGetGainsTimelineHistoricExchangeRates._usd_history({})
+        )
+        crypto = AsyncMock()
+
+        async def closes(external_ids, from_date, to_date):
+            return [
+                CryptoDailyClose(day, Dezimal(closes_in_dollars), "defillama")
+                for day in _days(from_date, to_date)
+            ]
+
+        crypto.get_closes.side_effect = closes
+        use_case = GetGainsTimelineImpl(
+            port,
+            exchange,
+            entity,
+            metal,
+            instrument_price_history=storage,
+            historic_exchange_rate_provider=fx,
+            crypto_price_history=crypto,
+        )
+        return use_case, crypto
+
+    @pytest.mark.asyncio
+    async def test_replayed_coins_are_valued_at_their_past_dollar_price(self):
+        use_case, crypto = self._crypto_use_case()
+
+        result = await use_case.execute(_query())
+
+        by_day = {point.date: point for point in result.points}
+        # 150 dollars at 1.25 dollars a euro
+        assert by_day[date(2025, 2, 4)].metrics.value == Dezimal(120)
+        assert by_day[date(2025, 2, 4)].metrics.gain == Dezimal(20)
+        assert by_day[date(2025, 2, 4)].metrics.net_contributions == Dezimal(100)
+        assert not by_day[date(2025, 2, 4)].estimated
+        crypto.get_closes.assert_awaited_once()
+        assert crypto.get_closes.await_args.args[:2] == (
+            {"COINGECKO": "bitcoin"},
+            date(2025, 2, 3),
+        )
+
+    @pytest.mark.asyncio
+    async def test_coin_closes_are_only_asked_for_the_days_not_cached(self):
+        storage = AsyncMock()
+        storage.get_history.return_value = [
+            InstrumentPricePoint(date=day, price=Dezimal(150), currency="USD")
+            for day in _days(date(2025, 2, 3), date(2025, 2, 10))
+        ]
+        storage.get_empty_gap_days.return_value = set()
+        use_case, crypto = self._crypto_use_case(storage)
+
+        await use_case.execute(_query())
+
+        storage.get_history.assert_awaited()
+        assert storage.get_history.await_args.args[0] == "CRYPTO:COINGECKO:bitcoin"
+        assert crypto.get_closes.await_args.args[1] == date(2025, 2, 11)
+        stored = storage.upsert.await_args
+        assert stored.args[0] == "CRYPTO:COINGECKO:bitcoin"
+        assert stored.kwargs["source"] == "defillama"
+
+    @pytest.mark.asyncio
+    async def test_coins_without_a_price_provider_stay_at_cost(self):
+        use_case, _ = _build([], [_flow(date(2025, 2, 3), TxType.BUY, "100", "1")])
+
+        result = await use_case.execute(_query())
+
+        by_day = {point.date: point for point in result.points}
+        assert by_day[date(2025, 2, 4)].metrics.value == Dezimal(100)
+        assert by_day[date(2025, 2, 4)].estimated
+
     @pytest.mark.asyncio
     async def test_transactions_only_entity_shows_history_and_realized_gain(self):
         buy_day = date(2024, 11, 1)
@@ -2524,7 +2620,7 @@ class TestGetGainsTimelineReplay:
 
         assert result.xirr is not None
         assert Dezimal("0.09") < result.xirr < Dezimal("0.11")
-        assert result.annualized_xirr is not None
+        assert result.cumulative_xirr is not None
 
     @pytest.mark.asyncio
     async def test_open_replayed_position_extends_to_yesterday(self):
@@ -2809,8 +2905,85 @@ class TestGetGainsTimelineReplay:
         _, kwargs = history_storage.upsert.call_args
         assert kwargs["source"] == "yfinance"
         history_storage.save_resolved_symbol.assert_awaited_once_with(
-            "FUND:IE00TEST", "IE00TEST.F", source="yfinance"
+            "FUND:IE00TEST:EUR", "IE00TEST.F", source="yfinance"
         )
+
+    @pytest.mark.asyncio
+    async def test_prices_each_currency_of_an_isin_from_its_own_listing(self):
+        from domain.instrument_history import InstrumentPricePoint
+
+        buy_day = date(2024, 11, 1)
+        port = AsyncMock(spec=GainsTimelinePort)
+        port.get_data_version.return_value = "1"
+        port.get_asset_snapshots.return_value = []
+        port.get_flows.return_value = [
+            GainsFlow(
+                holder=holder,
+                product_type=ProductType.STOCK_ETF,
+                asset_key="CA11777Q2099",
+                moment=datetime(buy_day.year, buy_day.month, buy_day.day, 12),
+                amount=Dezimal(100),
+                currency=currency,
+                quantity=Dezimal(30),
+                transaction_type=TxType.BUY,
+                name="B2GOLD CORPORATION",
+                ticker=ticker,
+            )
+            for holder, currency, ticker in (
+                ("myinvestor", "USD", "BTG US"),
+                ("trade-republic", "EUR", None),
+            )
+        ]
+        port.get_settlements.return_value = []
+        exchange = AsyncMock()
+        exchange.get.return_value = {}
+        entity = AsyncMock()
+        entity.get_disabled_entities.return_value = []
+        entity.get_all.return_value = []
+        metal = AsyncMock()
+        metal.get_price_history.return_value = None
+        history_storage = AsyncMock()
+        history_storage.is_no_result.return_value = False
+        history_storage.get_history.return_value = []
+        history_storage.get_covered_range.return_value = None
+        history_storage.get_resolved_symbol.return_value = None
+        history_provider = AsyncMock()
+
+        async def listing_history(request, *_):
+            symbol = {"USD": "BTG", "EUR": "5BG.F"}[request.currency]
+            point = InstrumentPricePoint(
+                date=buy_day, price=Dezimal(4), currency=request.currency
+            )
+            return [point], symbol, "yfinance"
+
+        history_provider.get_history.side_effect = listing_history
+        history_provider.get_splits.return_value = []
+        use_case = GetGainsTimelineImpl(
+            port, exchange, entity, metal, history_provider, history_storage
+        )
+
+        await use_case.execute(
+            GainsTimelineQuery(
+                assets=[GainsAssetFilter(product_type=ProductType.STOCK_ETF)],
+                entities=[uuid4()],
+            )
+        )
+
+        requests = {
+            call.args[0].currency: call.args[0]
+            for call in history_provider.get_history.await_args_list
+        }
+        assert set(requests) == {"USD", "EUR"}
+        assert requests["USD"].ticker == "BTG US"
+        assert requests["EUR"].ticker is None
+        saved = {
+            call.args[:2]
+            for call in history_storage.save_resolved_symbol.await_args_list
+        }
+        assert saved == {
+            ("STOCK_ETF:CA11777Q2099:USD", "BTG"),
+            ("STOCK_ETF:CA11777Q2099:EUR", "5BG.F"),
+        }
 
     @pytest.mark.asyncio
     async def test_etf_typed_snapshot_classifies_stock_etf_as_etf(self):
@@ -3678,6 +3851,110 @@ class TestGetGainsTimelineReplay:
         assert transfer.gain == transfer.value - Dezimal("3238.70")
         assert abs(transfer.gain) < Dezimal(30)
 
+    @staticmethod
+    def _renamed_stock_case(reported):
+        def stock_flow(day, amount, quantity):
+            return GainsFlow(
+                holder="myinvestor",
+                product_type=ProductType.STOCK_ETF,
+                asset_key="CA0679011084",
+                moment=datetime(day.year, day.month, day.day, 12),
+                amount=Dezimal(amount),
+                currency="USD",
+                quantity=Dezimal(quantity),
+                transaction_type=TxType.BUY,
+                name="BARRICK GOLD CORP",
+            )
+
+        seen = date(2026, 12, 21)
+        snapshot = AssetSnapshot(
+            holder="myinvestor",
+            moment=datetime(seen.year, seen.month, seen.day, 12),
+            valuations=[
+                AssetValuation(
+                    product_type=ProductType.STOCK_ETF,
+                    asset_key=isin,
+                    currency="USD",
+                    quantity=Dezimal(quantity),
+                    market_value=Dezimal(value),
+                    cost_basis=Dezimal(cost),
+                )
+                for isin, quantity, value, cost in reported
+            ],
+        )
+        use_case, _ = _build(
+            [snapshot],
+            [
+                stock_flow(date(2024, 7, 18), "296.68", "16"),
+                stock_flow(date(2024, 12, 17), "115.21", "7"),
+            ],
+        )
+        return use_case
+
+    @staticmethod
+    def _stock_query():
+        return GainsTimelineQuery(
+            assets=[GainsAssetFilter(product_type=ProductType.STOCK_ETF)],
+            entities=[uuid4()],
+            base_currency="USD",
+        )
+
+    @pytest.mark.asyncio
+    async def test_trades_follow_a_holding_reported_under_its_new_isin(self):
+        use_case = self._renamed_stock_case(
+            [("CA06849F1080", "23", "805.69", "411.89")]
+        )
+
+        result = await use_case.execute(self._stock_query())
+
+        last = result.points[-1].metrics
+        assert last.value == Dezimal("805.69")
+        assert last.net_contributions == Dezimal("411.89")
+        assert last.gain == Dezimal("393.80")
+
+    def test_the_reported_ticker_wins_over_the_one_traded_under(self):
+        traded = GainsFlow(
+            holder="myinvestor",
+            product_type=ProductType.STOCK_ETF,
+            asset_key="CA06849F1080",
+            moment=datetime(2024, 7, 18, 12),
+            amount=Dezimal(100),
+            currency="USD",
+            transaction_type=TxType.BUY,
+            ticker="GOLD US",
+        )
+        reported = AssetSnapshot(
+            holder="myinvestor",
+            moment=datetime(2026, 12, 21, 12),
+            valuations=[
+                AssetValuation(
+                    product_type=ProductType.STOCK_ETF,
+                    asset_key="CA06849F1080",
+                    currency="USD",
+                    market_value=Dezimal(800),
+                    ticker="B",
+                )
+            ],
+        )
+
+        tickers = GetGainsTimelineImpl._broker_tickers([traded], [reported])
+
+        assert tickers == {("CA06849F1080", "USD"): "B"}
+
+    @pytest.mark.asyncio
+    async def test_an_ambiguous_new_isin_is_not_guessed(self):
+        use_case = self._renamed_stock_case(
+            [
+                ("CA06849F1080", "23", "805.69", "411.89"),
+                ("US0000000001", "23", "500", "400"),
+            ]
+        )
+
+        result = await use_case.execute(self._stock_query())
+
+        last = result.points[-1].metrics
+        assert last.net_contributions != Dezimal("411.89")
+
     @pytest.mark.asyncio
     async def test_isin_change_closes_book_on_merger_exit(self):
         # Liberbank ES0168675009 -> ES0168675090 (reverse split) -> swapped into
@@ -3837,6 +4114,75 @@ class TestGetGainsTimelineReplay:
         assert by_day[buy_day].metrics.value == Dezimal(1000)
         assert by_day[buy_day].metrics.cost_basis == Dezimal(1000)
         assert by_day[buy_day].estimated
+
+    @pytest.mark.asyncio
+    async def test_coins_moved_to_another_exchange_are_not_a_withdrawal(self):
+        buy_day = date(2025, 1, 6)
+        move_day = date(2025, 3, 3)
+        seen_day = date(2025, 3, 10)
+
+        def coin_flow(holder, day, ttype, amount, quantity):
+            return GainsFlow(
+                holder=holder,
+                product_type=ProductType.CRYPTO,
+                asset_key="BTC",
+                moment=datetime(day.year, day.month, day.day, 12),
+                amount=Dezimal(amount),
+                currency="EUR",
+                quantity=Dezimal(quantity),
+                transaction_type=ttype,
+            )
+
+        use_case, _ = _build(
+            [
+                AssetSnapshot(
+                    holder="bitvavo",
+                    moment=datetime(seen_day.year, seen_day.month, seen_day.day, 12),
+                    valuations=[_valuation("0.0199", "1200")],
+                )
+            ],
+            [
+                coin_flow("binance", buy_day, TxType.BUY, "1000", "0.02"),
+                # the exchange values the withdrawal, the receiving one does not
+                coin_flow("binance", move_day, TxType.TRANSFER_OUT, "1300", "0.02"),
+                coin_flow("bitvavo", move_day, TxType.TRANSFER_IN, "0", "0.0199"),
+            ],
+        )
+
+        result = await use_case.execute(_query())
+
+        metrics = result.points[-1].metrics
+        assert metrics.value == Dezimal(1200)
+        assert metrics.net_contributions == Dezimal(1000)
+        assert metrics.gain == Dezimal(200)
+
+    def test_custody_moves_pair_with_the_closest_quantity_sent(self):
+        move_day = datetime(2026, 8, 26, 12)
+
+        def coin_flow(holder, ttype, amount, quantity):
+            return GainsFlow(
+                holder=holder,
+                product_type=ProductType.CRYPTO,
+                asset_key="BTC",
+                moment=move_day,
+                amount=Dezimal(amount),
+                currency="EUR",
+                quantity=Dezimal(quantity),
+                transaction_type=ttype,
+            )
+
+        small_out = coin_flow("binance", TxType.TRANSFER_OUT, "33.9", "0.0005")
+        large_out = coin_flow("binance", TxType.TRANSFER_OUT, "1512.71", "0.02231228")
+        # a fixed network fee takes 4% of the small withdrawal
+        small_in = coin_flow("bitvavo", TxType.TRANSFER_IN, "0", "0.00048")
+        large_in = coin_flow("bitvavo", TxType.TRANSFER_IN, "0", "0.02229228")
+        unrelated_in = coin_flow("ledger", TxType.TRANSFER_IN, "0", "0.01")
+
+        pairs = GetGainsTimelineImpl._replay_transfer_pairs(
+            [large_out, small_out, large_in, small_in, unrelated_in]
+        )
+
+        assert pairs == {id(large_in): large_out, id(small_in): small_out}
 
     @pytest.mark.asyncio
     async def test_unmatched_custody_transfer_is_valued_at_market(self):
@@ -4765,7 +5111,7 @@ class TestGetGainsTimelineBoundedRange:
         assert metrics.index == Dezimal("102.5")
 
     @pytest.mark.asyncio
-    async def test_computes_annualized_xirr_for_long_periods(self):
+    async def test_computes_cumulative_xirr_for_a_year(self):
         first_day = date(2025, 1, 1)
         second_day = date(2026, 1, 1)
         use_case, _ = _build(
@@ -4778,11 +5124,27 @@ class TestGetGainsTimelineBoundedRange:
         result = await use_case.execute(_query())
 
         assert result.xirr is not None
-        assert result.annualized_xirr is not None
-        assert Dezimal("0.099") < result.annualized_xirr < Dezimal("0.101")
+        assert result.cumulative_xirr is not None
+        assert Dezimal("0.099") < result.cumulative_xirr < Dezimal("0.101")
 
     @pytest.mark.asyncio
-    async def test_annualized_xirr_omitted_for_short_periods(self):
+    async def test_cumulative_xirr_compounds_the_yearly_rate_over_the_period(self):
+        first_day = date(2024, 1, 1)
+        second_day = date(2026, 1, 1)
+        use_case, _ = _build(
+            [
+                _snapshot(first_day, "1", "100", cost_basis="100"),
+                _snapshot(second_day, "1", "121", cost_basis="100"),
+            ]
+        )
+
+        result = await use_case.execute(_query())
+
+        assert Dezimal("0.099") < result.xirr < Dezimal("0.101")
+        assert Dezimal("0.209") < result.cumulative_xirr < Dezimal("0.211")
+
+    @pytest.mark.asyncio
+    async def test_cumulative_xirr_omitted_for_short_periods(self):
         first_day = date(2025, 1, 1)
         second_day = date(2025, 1, 20)
         use_case, _ = _build(
@@ -4795,7 +5157,7 @@ class TestGetGainsTimelineBoundedRange:
         result = await use_case.execute(_query())
 
         assert result.xirr is not None
-        assert result.annualized_xirr is None
+        assert result.cumulative_xirr is None
 
 
 class TestGetGainsTimelineIndexRebasing:

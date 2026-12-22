@@ -4,7 +4,7 @@ import pytest
 
 from domain.dezimal import Dezimal
 from domain.fetch_result import FetchOptions
-from domain.global_position import ProductType
+from domain.global_position import AccountType, ProductType
 from domain.native_entities import BITVAVO
 from domain.transactions import TxType
 from infrastructure.client.entity.exchange.bitvavo.bitvavo_fetcher import (
@@ -171,7 +171,7 @@ async def test_malformed_transaction_does_not_drop_the_others():
 
 
 @pytest.mark.asyncio
-async def test_global_position_values_crypto_in_eur_and_excludes_fiat():
+async def test_global_position_values_crypto_in_eur_and_keeps_fiat_out_of_crypto():
     balance = [
         {"symbol": "BTC", "available": "0.02", "inOrder": "0.01"},
         {"symbol": "EUR", "available": "15.5", "inOrder": "0"},
@@ -190,3 +190,36 @@ async def test_global_position_values_crypto_in_eur_and_excludes_fiat():
     assert by_symbol["BTC"].market_value == Dezimal("1500")
     assert by_symbol["BTC"].currency == "EUR"
     assert by_symbol["XYZ"].market_value is None
+
+
+@pytest.mark.asyncio
+async def test_global_position_reports_fiat_balances_as_accounts():
+    balance = [
+        {"symbol": "BTC", "available": "0.02658421", "inOrder": "0"},
+        {"symbol": "EUR", "available": "89.5", "inOrder": "10"},
+        {"symbol": "USD", "available": "0", "inOrder": "0"},
+    ]
+
+    position = await _fetcher(balance=balance).global_position()
+
+    accounts = position.products[ProductType.ACCOUNT].entries
+    assert len(accounts) == 1
+    account = accounts[0]
+    assert account.currency == "EUR"
+    assert account.total == Dezimal("99.5")
+    assert account.type == AccountType.VIRTUAL_WALLET
+    assert account.id is not None
+    assets = position.products[ProductType.CRYPTO].entries[0].assets
+    assert [asset.symbol for asset in assets] == ["BTC"]
+
+
+@pytest.mark.asyncio
+async def test_global_position_has_no_account_product_without_fiat_balance():
+    balance = [
+        {"symbol": "BTC", "available": "0.01", "inOrder": "0"},
+        {"symbol": "EUR", "available": "0", "inOrder": "0"},
+    ]
+
+    position = await _fetcher(balance=balance).global_position()
+
+    assert ProductType.ACCOUNT not in position.products

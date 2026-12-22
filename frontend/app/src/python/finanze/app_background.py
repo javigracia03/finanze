@@ -113,6 +113,9 @@ class MobileBackgroundApp:
         from infrastructure.client.rates.fx.historic_exchange_rate_client import (
             HistoricExchangeRateClient,
         )
+        from infrastructure.client.rates.crypto.crypto_price_history_adapter import (
+            CryptoPriceHistoryAdapter,
+        )
         from infrastructure.client.dataset.mobile_static_dataset_store import (
             MobileStaticDatasetStore,
         )
@@ -212,6 +215,7 @@ class MobileBackgroundApp:
             inst_provider,
             instrument_history_repo,
             historic_exchange_rate_provider=historic_fx_client,
+            crypto_price_history=CryptoPriceHistoryAdapter(),
         )
 
         await self.ex_storage.initialize()
@@ -430,9 +434,9 @@ class MobileBackgroundApp:
             "quality": result.quality.value,
             "basis_status": result.basis_status.value,
             "xirr": float(result.xirr) if result.xirr is not None else None,
-            "annualized_xirr": (
-                float(result.annualized_xirr)
-                if result.annualized_xirr is not None
+            "cumulative_xirr": (
+                float(result.cumulative_xirr)
+                if result.cumulative_xirr is not None
                 else None
             ),
             "opening_value": (
