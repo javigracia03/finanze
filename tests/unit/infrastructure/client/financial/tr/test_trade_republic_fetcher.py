@@ -865,6 +865,147 @@ class TestFetcherTransactionsHardening:
         assert tx.amount == Dezimal("0.37")
         assert tx.net_amount == Dezimal("0.37")
 
+    def _cash_distribution_tx(self, event_type="SSP_CORPORATE_ACTION_CASH"):
+        return {
+            "id": "tx-distribution",
+            "title": "Example Corp",
+            "subtitle": "Cash dividend",
+            "status": "EXECUTED",
+            "eventType": event_type,
+            "timestamp": "2026-06-10T13:51:37.901+0000",
+            "amount": {"currency": "EUR", "value": 6.22},
+            "icon": "logos/ES0000000001/v2",
+            "details": {
+                "sections": [
+                    {
+                        "title": "You received €6.22",
+                        "type": "header",
+                        "data": {"icon": "logos/ES0000000001/v2"},
+                    },
+                    {
+                        "title": "Overview",
+                        "type": "table",
+                        "data": [
+                            {
+                                "title": "Asset",
+                                "detail": {
+                                    "type": "text",
+                                    "text": "Example Corp",
+                                    "action": {
+                                        "type": "instrumentDetail",
+                                        "payload": "ES0000000001",
+                                    },
+                                },
+                            },
+                            {
+                                "title": "Transaction",
+                                "detail": {
+                                    "type": "text",
+                                    "text": "Paid out",
+                                    "action": {
+                                        "type": "infoPage",
+                                        "payload": {
+                                            "sections": [
+                                                {
+                                                    "title": "Payout",
+                                                    "type": "table",
+                                                    "data": [
+                                                        {
+                                                            "title": "Gross",
+                                                            "detail": {
+                                                                "type": "text",
+                                                                "text": "€7.40",
+                                                            },
+                                                        }
+                                                    ],
+                                                }
+                                            ]
+                                        },
+                                    },
+                                },
+                            },
+                        ],
+                    },
+                ]
+            },
+        }
+
+    @pytest.mark.asyncio
+    async def test_share_less_dividend_logs_detail_structure_without_values(
+        self, caplog
+    ):
+        raw_tx = self._cash_distribution_tx()
+
+        with caplog.at_level("INFO"):
+            txs = await self._map_single(raw_tx, type_id="STOCK")
+
+        assert len(txs.investment) == 1
+        lines = [
+            record.getMessage()
+            for record in caplog.records
+            if "TR dividend detail structure" in record.getMessage()
+        ]
+        assert len(lines) == 1
+        line = lines[0]
+        assert "event=SSP_CORPORATE_ACTION_CASH" in line
+        assert "Overview[table]" in line
+        assert "Asset(text){action,text,type} action=instrumentDetail" in line
+        assert "Payout[table]: Gross(text){text,type}" in line
+        for value in ("6.22", "7.40", "Example Corp", "Paid out", "ES0000000001"):
+            assert value not in line
+
+    @pytest.mark.asyncio
+    async def test_dividend_with_shares_and_tax_does_not_log_structure(self, caplog):
+        raw_tx = self._cash_distribution_tx()
+        raw_tx["details"]["sections"][1]["data"] = [
+            {"title": "Shares", "detail": {"text": "10"}},
+            {"title": "Tax", "detail": {"text": "1.18"}},
+        ]
+
+        with caplog.at_level("INFO"):
+            txs = await self._map_single(raw_tx, type_id="STOCK")
+
+        tx = txs.investment[0]
+        assert tx.shares == Dezimal(10)
+        assert tx.retentions == Dezimal("1.18")
+        assert "TR dividend detail structure" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_share_premium_repayment_mapped_as_repayment(self, caplog):
+        raw_tx = self._cash_distribution_tx("SSP_CORPORATE_ACTION_CASH_NON_DIVIDEND")
+        raw_tx["details"]["sections"][1]["data"].append(
+            {"title": "Tax", "detail": {"text": "€1.18"}}
+        )
+
+        with caplog.at_level("INFO"):
+            txs = await self._map_single(raw_tx, type_id="STOCK")
+
+        assert len(txs.investment) == 1
+        tx = txs.investment[0]
+        assert isinstance(tx, StockTx)
+        assert tx.type == TxType.REPAYMENT
+        assert tx.isin == "ES0000000001"
+        assert tx.shares is None
+        assert tx.net_amount == Dezimal("6.22")
+        assert tx.retentions == Dezimal("1.18")
+        assert tx.amount == Dezimal("7.40")
+        assert (
+            "TR dividend detail structure event=SSP_CORPORATE_ACTION_CASH_NON_DIVIDEND"
+            in caplog.text
+        )
+
+    @pytest.mark.asyncio
+    async def test_share_premium_event_type_no_longer_reported_as_ignored(self, caplog):
+        fetcher = _make_fetcher()
+        premium = self._cash_distribution_tx("SSP_CORPORATE_ACTION_CASH_NON_DIVIDEND")
+        fetcher._client.get_transactions = AsyncMock(return_value=[premium])
+
+        with caplog.at_level("INFO"):
+            movements = await fetcher._fetch_account_movements(set(), FetchOptions())
+
+        assert movements == []
+        assert "Ignored Trade Republic event types" not in caplog.text
+
     @pytest.mark.asyncio
     async def test_buy_without_shares_still_skipped(self):
         raw_tx = self._buy_tx()
