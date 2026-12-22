@@ -971,6 +971,40 @@ class TestFetcherTransactionsHardening:
         assert "TR dividend detail structure" not in caplog.text
 
     @pytest.mark.asyncio
+    async def test_dividend_details_in_french_give_shares_and_tax(self, caplog):
+        raw_tx = self._cash_distribution_tx()
+        raw_tx["amount"] = {"currency": "EUR", "value": 1.97}
+        raw_tx["details"]["sections"] = [
+            {"title": "Vous avez reçu 1,97 €", "type": "header", "data": {}},
+            {
+                "title": "Synthèse",
+                "type": "table",
+                "data": [{"title": "Actif", "detail": {"text": "Example Corp"}}],
+            },
+            {
+                "title": "Transaction",
+                "type": "table",
+                "data": [
+                    {"title": "Actions", "detail": {"text": "173,786961"}},
+                    {"title": "Dividende par action", "detail": {"text": "0,0175 €"}},
+                    {"title": "Impôt", "detail": {"text": "1,07 €"}},
+                    {"title": "Total", "detail": {"text": "1,97 €"}},
+                ],
+            },
+        ]
+
+        with caplog.at_level("INFO"):
+            txs = await self._map_single(raw_tx, type_id="STOCK")
+
+        tx = txs.investment[0]
+        assert tx.type == TxType.DIVIDEND
+        assert tx.shares == Dezimal("173.786961")
+        assert tx.retentions == Dezimal("1.07")
+        assert tx.net_amount == Dezimal("1.97")
+        assert tx.amount == Dezimal("3.04")
+        assert "TR dividend detail structure" not in caplog.text
+
+    @pytest.mark.asyncio
     async def test_share_premium_repayment_mapped_as_repayment(self, caplog):
         raw_tx = self._cash_distribution_tx("SSP_CORPORATE_ACTION_CASH_NON_DIVIDEND")
         raw_tx["details"]["sections"][1]["data"].append(
