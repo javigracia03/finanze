@@ -2620,7 +2620,7 @@ class TestGetGainsTimelineReplay:
 
         assert result.xirr is not None
         assert Dezimal("0.09") < result.xirr < Dezimal("0.11")
-        assert result.annualized_xirr is not None
+        assert result.cumulative_xirr is not None
 
     @pytest.mark.asyncio
     async def test_open_replayed_position_extends_to_yesterday(self):
@@ -5111,7 +5111,7 @@ class TestGetGainsTimelineBoundedRange:
         assert metrics.index == Dezimal("102.5")
 
     @pytest.mark.asyncio
-    async def test_computes_annualized_xirr_for_long_periods(self):
+    async def test_computes_cumulative_xirr_for_a_year(self):
         first_day = date(2025, 1, 1)
         second_day = date(2026, 1, 1)
         use_case, _ = _build(
@@ -5124,11 +5124,27 @@ class TestGetGainsTimelineBoundedRange:
         result = await use_case.execute(_query())
 
         assert result.xirr is not None
-        assert result.annualized_xirr is not None
-        assert Dezimal("0.099") < result.annualized_xirr < Dezimal("0.101")
+        assert result.cumulative_xirr is not None
+        assert Dezimal("0.099") < result.cumulative_xirr < Dezimal("0.101")
 
     @pytest.mark.asyncio
-    async def test_annualized_xirr_omitted_for_short_periods(self):
+    async def test_cumulative_xirr_compounds_the_yearly_rate_over_the_period(self):
+        first_day = date(2024, 1, 1)
+        second_day = date(2026, 1, 1)
+        use_case, _ = _build(
+            [
+                _snapshot(first_day, "1", "100", cost_basis="100"),
+                _snapshot(second_day, "1", "121", cost_basis="100"),
+            ]
+        )
+
+        result = await use_case.execute(_query())
+
+        assert Dezimal("0.099") < result.xirr < Dezimal("0.101")
+        assert Dezimal("0.209") < result.cumulative_xirr < Dezimal("0.211")
+
+    @pytest.mark.asyncio
+    async def test_cumulative_xirr_omitted_for_short_periods(self):
         first_day = date(2025, 1, 1)
         second_day = date(2025, 1, 20)
         use_case, _ = _build(
@@ -5141,7 +5157,7 @@ class TestGetGainsTimelineBoundedRange:
         result = await use_case.execute(_query())
 
         assert result.xirr is not None
-        assert result.annualized_xirr is None
+        assert result.cumulative_xirr is None
 
 
 class TestGetGainsTimelineIndexRebasing:

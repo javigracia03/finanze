@@ -256,8 +256,9 @@ class GainsTimeline:
     basis: GainsBasis = GainsBasis.NET_CONTRIBUTIONS
     quality: GainsQuality = GainsQuality.COMPLETE
     basis_status: GainsBasisStatus = GainsBasisStatus.NOT_APPLICABLE
+    # money-weighted return a year, and that rate compounded over the period
     xirr: Optional[Dezimal] = None
-    annualized_xirr: Optional[Dezimal] = None
+    cumulative_xirr: Optional[Dezimal] = None
     opening_value: Optional[Dezimal] = None
     warnings: list[GainsWarning] = field(default_factory=list)
     not_applicable_reasons: list[GainsNotApplicableReason] = field(default_factory=list)

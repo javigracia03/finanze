@@ -106,7 +106,7 @@ async def test_get_gains_timeline_maps_query_and_serializes_response():
         "quality": "COMPLETE",
         "basis_status": "NOT_APPLICABLE",
         "xirr": None,
-        "annualized_xirr": None,
+        "cumulative_xirr": None,
         "opening_value": None,
         "observed_until": None,
         "warnings": [],
