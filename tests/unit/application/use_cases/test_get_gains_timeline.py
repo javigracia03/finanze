@@ -3851,6 +3851,110 @@ class TestGetGainsTimelineReplay:
         assert transfer.gain == transfer.value - Dezimal("3238.70")
         assert abs(transfer.gain) < Dezimal(30)
 
+    @staticmethod
+    def _renamed_stock_case(reported):
+        def stock_flow(day, amount, quantity):
+            return GainsFlow(
+                holder="myinvestor",
+                product_type=ProductType.STOCK_ETF,
+                asset_key="CA0679011084",
+                moment=datetime(day.year, day.month, day.day, 12),
+                amount=Dezimal(amount),
+                currency="USD",
+                quantity=Dezimal(quantity),
+                transaction_type=TxType.BUY,
+                name="BARRICK GOLD CORP",
+            )
+
+        seen = date(2026, 12, 21)
+        snapshot = AssetSnapshot(
+            holder="myinvestor",
+            moment=datetime(seen.year, seen.month, seen.day, 12),
+            valuations=[
+                AssetValuation(
+                    product_type=ProductType.STOCK_ETF,
+                    asset_key=isin,
+                    currency="USD",
+                    quantity=Dezimal(quantity),
+                    market_value=Dezimal(value),
+                    cost_basis=Dezimal(cost),
+                )
+                for isin, quantity, value, cost in reported
+            ],
+        )
+        use_case, _ = _build(
+            [snapshot],
+            [
+                stock_flow(date(2024, 7, 18), "296.68", "16"),
+                stock_flow(date(2024, 12, 17), "115.21", "7"),
+            ],
+        )
+        return use_case
+
+    @staticmethod
+    def _stock_query():
+        return GainsTimelineQuery(
+            assets=[GainsAssetFilter(product_type=ProductType.STOCK_ETF)],
+            entities=[uuid4()],
+            base_currency="USD",
+        )
+
+    @pytest.mark.asyncio
+    async def test_trades_follow_a_holding_reported_under_its_new_isin(self):
+        use_case = self._renamed_stock_case(
+            [("CA06849F1080", "23", "805.69", "411.89")]
+        )
+
+        result = await use_case.execute(self._stock_query())
+
+        last = result.points[-1].metrics
+        assert last.value == Dezimal("805.69")
+        assert last.net_contributions == Dezimal("411.89")
+        assert last.gain == Dezimal("393.80")
+
+    def test_the_reported_ticker_wins_over_the_one_traded_under(self):
+        traded = GainsFlow(
+            holder="myinvestor",
+            product_type=ProductType.STOCK_ETF,
+            asset_key="CA06849F1080",
+            moment=datetime(2024, 7, 18, 12),
+            amount=Dezimal(100),
+            currency="USD",
+            transaction_type=TxType.BUY,
+            ticker="GOLD US",
+        )
+        reported = AssetSnapshot(
+            holder="myinvestor",
+            moment=datetime(2026, 12, 21, 12),
+            valuations=[
+                AssetValuation(
+                    product_type=ProductType.STOCK_ETF,
+                    asset_key="CA06849F1080",
+                    currency="USD",
+                    market_value=Dezimal(800),
+                    ticker="B",
+                )
+            ],
+        )
+
+        tickers = GetGainsTimelineImpl._broker_tickers([traded], [reported])
+
+        assert tickers == {("CA06849F1080", "USD"): "B"}
+
+    @pytest.mark.asyncio
+    async def test_an_ambiguous_new_isin_is_not_guessed(self):
+        use_case = self._renamed_stock_case(
+            [
+                ("CA06849F1080", "23", "805.69", "411.89"),
+                ("US0000000001", "23", "500", "400"),
+            ]
+        )
+
+        result = await use_case.execute(self._stock_query())
+
+        last = result.points[-1].metrics
+        assert last.net_contributions != Dezimal("411.89")
+
     @pytest.mark.asyncio
     async def test_isin_change_closes_book_on_merger_exit(self):
         # Liberbank ES0168675009 -> ES0168675090 (reverse split) -> swapped into
