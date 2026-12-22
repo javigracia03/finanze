@@ -153,6 +153,62 @@ def get_section(d, title):
     return None
 
 
+STRUCTURE_LABEL_MAX_LENGTH = 40
+STRUCTURE_MAX_DEPTH = 3
+
+
+def _structure_label(value) -> str:
+    # Labels can embed amounts or share counts, digits are masked to keep them out of logs
+    if not isinstance(value, str):
+        return ""
+    return re.sub(r"\d", "#", " ".join(value.split()))[:STRUCTURE_LABEL_MAX_LENGTH]
+
+
+def _describe_detail_row(row, depth: int) -> str:
+    if not isinstance(row, dict):
+        return type(row).__name__
+    detail = row.get("detail")
+    if not isinstance(detail, dict):
+        return f"{_structure_label(row.get('title'))}(no detail)"
+    description = (
+        f"{_structure_label(row.get('title'))}"
+        f"({_structure_label(detail.get('type'))})"
+        f"{{{','.join(sorted(detail))}}}"
+    )
+    action = detail.get("action")
+    if not isinstance(action, dict):
+        return description
+    description += f" action={_structure_label(action.get('type'))}"
+    payload = action.get("payload")
+    nested = payload.get("sections") if isinstance(payload, dict) else None
+    if isinstance(nested, list) and depth < STRUCTURE_MAX_DEPTH:
+        description += f" > ({describe_detail_structure(nested, depth + 1)})"
+    return description
+
+
+def describe_detail_structure(sections, depth: int = 0) -> str:
+    """Section titles, types and keys of a timeline detail, without any of its values."""
+    if not isinstance(sections, list):
+        return type(sections).__name__
+    parts = []
+    for section in sections:
+        if not isinstance(section, dict):
+            parts.append(type(section).__name__)
+            continue
+        section_type = section.get("type")
+        # Header titles carry the received amount, e.g. "You received €0.37"
+        title = "" if section_type == "header" else section.get("title")
+        description = f"{_structure_label(title)}[{_structure_label(section_type)}]"
+        data = section.get("data")
+        if isinstance(data, list):
+            rows = "; ".join(_describe_detail_row(row, depth) for row in data)
+            description += f": {rows}"
+        elif isinstance(data, dict):
+            description += f"{{{','.join(sorted(data))}}}"
+        parts.append(description)
+    return " | ".join(parts)
+
+
 def _as_dezimal(value) -> Dezimal | None:
     if value is None or value == "":
         return None
@@ -639,6 +695,12 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
         "SSP_CORPORATE_ACTION_CASH",
     ]
 
+    # Cash paid back from capital, like Spanish share premium (prima de emisión)
+    # repayments, which reduce the acquisition cost instead of being dividend income
+    CAPITAL_REPAYMENT_TX_TYPES = [
+        "SSP_CORPORATE_ACTION_CASH_NON_DIVIDEND",
+    ]
+
     CORPORATE_ACTION_TX_TYPES = [
         "SSP_CORPORATE_ACTION_INVOICE_SHARES",
     ]
@@ -674,6 +736,7 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
         ACCOUNT_INTEREST_TX_TYPES
         + TRADE_TX_TYPES
         + DIVIDEND_TX_TYPES
+        + CAPITAL_REPAYMENT_TX_TYPES
         + CORPORATE_ACTION_TX_TYPES
         + OTHER_TX_TYPES
     )
@@ -1000,9 +1063,13 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
             tx_type = TxType.BUY
         elif event_type in self.DIVIDEND_TX_TYPES:
             tx_type = TxType.DIVIDEND
+        elif event_type in self.CAPITAL_REPAYMENT_TX_TYPES:
+            tx_type = TxType.REPAYMENT
         else:
             self._log.warning(f"Unknown transaction type: {subtitle}")
             return None
+
+        is_cash_distribution = tx_type in (TxType.DIVIDEND, TxType.REPAYMENT)
 
         detail_sections = (raw_tx.get("details") or {}).get("sections") or []
 
@@ -1058,6 +1125,8 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
             self._log.warning(
                 "No transaction/overview section for transaction %s", raw_tx.get("id")
             )
+            if is_cash_distribution:
+                self._log_detail_structure(raw_tx, event_type, detail_sections)
             return None
         tx_section = parent_tx_section["data"]
         inferred_locale = infer_locale_from_section(
@@ -1098,15 +1167,22 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
             if shares is None:
                 shares = parse_execution_shares(sub_tx_section, inferred_locale)
 
+        if is_cash_distribution and (
+            shares is None
+            or taxes is None
+            or event_type in self.CAPITAL_REPAYMENT_TX_TYPES
+        ):
+            self._log_detail_structure(raw_tx, event_type, detail_sections)
+
         fees = fees or 0
         taxes = taxes or 0
         amount = abs(net_amount_val + fees + taxes)
 
         # Newer dividend details only show the received total, without shares or tax
-        dividend_without_shares = (
-            tx_type == TxType.DIVIDEND and product_type != ProductType.CRYPTO
+        distribution_without_shares = (
+            is_cash_distribution and product_type != ProductType.CRYPTO
         )
-        if shares is None and not dividend_without_shares:
+        if shares is None and not distribution_without_shares:
             self._log.warning(
                 f"Could not get shares for ISIN {isin} transaction {raw_tx['id']}, skipping"
             )
@@ -1194,6 +1270,17 @@ class TradeRepublicFetcher(FinancialEntityFetcher):
                 linked_tx=None,
                 source=DataSource.REAL,
             )
+
+    def _log_detail_structure(
+        self, raw_tx: dict, event_type: str, detail_sections: list
+    ) -> None:
+        # Shows where newer details keep gross and tax, which are not parsed yet
+        self._log.info(
+            "TR dividend detail structure event=%s tx=%s: %s",
+            event_type,
+            raw_tx.get("id"),
+            describe_detail_structure(detail_sections),
+        )
 
     async def _map_corporate_action_tx(
         self,
