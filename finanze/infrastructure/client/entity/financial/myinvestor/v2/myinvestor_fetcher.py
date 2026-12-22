@@ -146,6 +146,7 @@ SIGNATURE_APPROVAL_TIMEOUT_SECONDS = 120
 SIGNATURE_POLL_INTERVAL_SECONDS = 3
 INAPP_SIGNATURE_METHOD = "INAPP"
 SMS_SIGNATURE_METHOD = "OTP_SMS"
+DIVIDEND_LOG_NEAREST_EVENTS = 3
 OLD_TXS_SMS_CODE_LENGTH = 6
 PENDING_SIGNATURE_STATUS = "PENDING"
 COMPLETE_SIGNATURE_STATUS = "COMPLETE"
@@ -1219,6 +1220,7 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     event_uses[event_id] = event_uses.get(event_id, 0) + 1
             matches[flow["reference"]] = candidates
         dividends = []
+        flows_by_ref = {flow["reference"]: flow for flow in flows}
         for cash_ref, candidates in matches.items():
             if len(candidates) == 1:
                 event_id, dividend = candidates[0]
@@ -1232,7 +1234,44 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 len(candidates),
                 sum(1 for _, dividend in candidates if dividend),
             )
+            if not candidates:
+                self._log_nearest_events(flows_by_ref[cash_ref], events)
         return dividends
+
+    def _log_nearest_events(self, flow: dict, events: list[dict]) -> None:
+        # Shows how the events MyInvestor returns differ from an unmatched cash
+        # flow; only security names, types and dates, never amounts
+        flow_dates = self._dividend_dates(flow)
+        if not flow_dates:
+            return
+
+        def distance(event: dict) -> int:
+            event_dates = self._dividend_dates(event)
+            if not event_dates:
+                return 10**6
+            return min(
+                abs((flow_date - event_date).days)
+                for flow_date in flow_dates
+                for event_date in event_dates
+            )
+
+        nearest = sorted(events, key=distance)[:DIVIDEND_LOG_NEAREST_EVENTS]
+        self._log.info(
+            "MyInvestor dividend flow name=%r dates=%s; %d events, nearest: %s",
+            self._dividend_name(flow.get("concept")),
+            [day.isoformat() for day in flow_dates],
+            len(events),
+            [
+                {
+                    "type": event.get("eventType"),
+                    "status": event.get("eventStatus"),
+                    "name": self._dividend_name(event.get("toolDescription")),
+                    "dates": [day.isoformat() for day in self._dividend_dates(event)],
+                    "keys": sorted(event),
+                }
+                for event in nearest
+            ],
+        )
 
     async def fetch_accounts(self) -> list[tuple[dict, Account, dict | None]]:
         accounts = await self._get_active_owned_accounts()

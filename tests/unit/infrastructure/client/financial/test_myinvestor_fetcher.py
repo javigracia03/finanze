@@ -508,6 +508,28 @@ async def test_dividend_reconciles_when_the_concept_shows_the_shares_held():
 
 
 @pytest.mark.asyncio
+async def test_unmatched_dividend_logs_the_nearest_events_without_amounts(caplog):
+    other = _dividend_event(toolDescription="OTHER SECURITY", amount="99.99")
+    fetcher = _dividend_fetcher(events=[other])
+
+    with caplog.at_level("INFO"):
+        result = await _classify_dividends(fetcher)
+
+    assert result["dividends"] == []
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if "nearest" in record.getMessage()
+    ]
+    assert "name='JPM GB EQ PR IN ACT UT E-U D'" in line
+    assert "'name': 'OTHER SECURITY'" in line
+    assert "'type': 'DE'" in line
+    assert "1 events" in line
+    for amount in ("99.99", "0.08"):
+        assert amount not in line
+
+
+@pytest.mark.asyncio
 async def test_dividends_require_paid_cash_and_reconcile_per_share_tax():
     fetcher = _dividend_fetcher(
         events=[
