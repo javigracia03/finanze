@@ -2809,8 +2809,85 @@ class TestGetGainsTimelineReplay:
         _, kwargs = history_storage.upsert.call_args
         assert kwargs["source"] == "yfinance"
         history_storage.save_resolved_symbol.assert_awaited_once_with(
-            "FUND:IE00TEST", "IE00TEST.F", source="yfinance"
+            "FUND:IE00TEST:EUR", "IE00TEST.F", source="yfinance"
         )
+
+    @pytest.mark.asyncio
+    async def test_prices_each_currency_of_an_isin_from_its_own_listing(self):
+        from domain.instrument_history import InstrumentPricePoint
+
+        buy_day = date(2024, 11, 1)
+        port = AsyncMock(spec=GainsTimelinePort)
+        port.get_data_version.return_value = "1"
+        port.get_asset_snapshots.return_value = []
+        port.get_flows.return_value = [
+            GainsFlow(
+                holder=holder,
+                product_type=ProductType.STOCK_ETF,
+                asset_key="CA11777Q2099",
+                moment=datetime(buy_day.year, buy_day.month, buy_day.day, 12),
+                amount=Dezimal(100),
+                currency=currency,
+                quantity=Dezimal(30),
+                transaction_type=TxType.BUY,
+                name="B2GOLD CORPORATION",
+                ticker=ticker,
+            )
+            for holder, currency, ticker in (
+                ("myinvestor", "USD", "BTG US"),
+                ("trade-republic", "EUR", None),
+            )
+        ]
+        port.get_settlements.return_value = []
+        exchange = AsyncMock()
+        exchange.get.return_value = {}
+        entity = AsyncMock()
+        entity.get_disabled_entities.return_value = []
+        entity.get_all.return_value = []
+        metal = AsyncMock()
+        metal.get_price_history.return_value = None
+        history_storage = AsyncMock()
+        history_storage.is_no_result.return_value = False
+        history_storage.get_history.return_value = []
+        history_storage.get_covered_range.return_value = None
+        history_storage.get_resolved_symbol.return_value = None
+        history_provider = AsyncMock()
+
+        async def listing_history(request, *_):
+            symbol = {"USD": "BTG", "EUR": "5BG.F"}[request.currency]
+            point = InstrumentPricePoint(
+                date=buy_day, price=Dezimal(4), currency=request.currency
+            )
+            return [point], symbol, "yfinance"
+
+        history_provider.get_history.side_effect = listing_history
+        history_provider.get_splits.return_value = []
+        use_case = GetGainsTimelineImpl(
+            port, exchange, entity, metal, history_provider, history_storage
+        )
+
+        await use_case.execute(
+            GainsTimelineQuery(
+                assets=[GainsAssetFilter(product_type=ProductType.STOCK_ETF)],
+                entities=[uuid4()],
+            )
+        )
+
+        requests = {
+            call.args[0].currency: call.args[0]
+            for call in history_provider.get_history.await_args_list
+        }
+        assert set(requests) == {"USD", "EUR"}
+        assert requests["USD"].ticker == "BTG US"
+        assert requests["EUR"].ticker is None
+        saved = {
+            call.args[:2]
+            for call in history_storage.save_resolved_symbol.await_args_list
+        }
+        assert saved == {
+            ("STOCK_ETF:CA11777Q2099:USD", "BTG"),
+            ("STOCK_ETF:CA11777Q2099:EUR", "5BG.F"),
+        }
 
     @pytest.mark.asyncio
     async def test_etf_typed_snapshot_classifies_stock_etf_as_etf(self):

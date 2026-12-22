@@ -48,8 +48,12 @@ class InstrumentHistoryLoader:
         self._storage = storage
 
     @staticmethod
-    def price_key(product_type: ProductType, asset_key: str) -> str:
-        return f"{product_type.value}:{asset_key}"
+    def price_key(
+        product_type: ProductType, asset_key: str, currency: Optional[str] = None
+    ) -> str:
+        if not currency:
+            return f"{product_type.value}:{asset_key}"
+        return f"{product_type.value}:{asset_key}:{currency}"
 
     @staticmethod
     def request_for(
