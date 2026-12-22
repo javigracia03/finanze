@@ -613,12 +613,17 @@ class MyInvestorAPIV2Client:
             "payload"
         ]["data"]
 
-    async def get_financial_events(self, securities_account_id: str):
-        return (
-            await self._get_request(
-                f"/broker/v2/financial-events?accountId={securities_account_id}"
-            )
-        )["payload"]["data"]
+    async def get_financial_events(
+        self,
+        securities_account_id: str,
+        from_date: Optional[date] = None,
+        to_date: Optional[date] = None,
+    ):
+        path = f"/broker/v2/financial-events?accountId={securities_account_id}"
+        if from_date:
+            to_date_str = date.strftime(to_date or date.today(), DATE_FORMAT)
+            path += f"&dateFrom={date.strftime(from_date, DATE_FORMAT)}&dateTo={to_date_str}"
+        return (await self._get_request(path))["payload"]["data"]
 
     async def get_financial_event_details(
         self, securities_account_id: str, event_id: str

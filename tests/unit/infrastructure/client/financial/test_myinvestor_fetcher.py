@@ -10,6 +10,7 @@ from domain.entity_login import LoginConfirmationType, LoginResultCode, TwoFacto
 from domain.fetch_pointer import FetchPointer, FetchPointerContext
 from domain.fetch_result import FetchOptions, FetchStage
 from domain.global_position import Account, AccountType, CardType
+from domain.settlement import SETTLEMENT_MAX_DAYS
 from domain.transactions import TxType
 from infrastructure.client.entity.financial.myinvestor.v2 import (
     myinvestor_fetcher as myinvestor_module,
@@ -508,6 +509,120 @@ async def test_dividend_reconciles_when_the_concept_shows_the_shares_held():
 
 
 @pytest.mark.asyncio
+async def test_a_matching_event_tells_why_it_was_not_mapped(caplog):
+    fetcher = _dividend_fetcher(details=_dividend_details(marketExpensesPercent="0.5"))
+
+    with caplog.at_level("INFO"):
+        result = await _classify_dividends(fetcher)
+
+    assert result["dividends"] == []
+    assert "not mapped to flow dividend-cash: unexpected signs" in caplog.text
+    assert "expenses==0=False" in caplog.text
+    assert "1 matching events, 0 with a mapped dividend" in caplog.text
+    assert "0.0992" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_unreadable_tax_shares_log_their_shape_without_digits(caplog):
+    fetcher = _dividend_fetcher(
+        details=_dividend_details(taxSharesMarketExpenses="0,0992")
+    )
+
+    with caplog.at_level("INFO"):
+        await _classify_dividends(fetcher)
+
+    assert "'taxSharesMarketExpenses': \"'9,9999'\"" in caplog.text
+    assert "0,0992" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_dividend_events_are_asked_from_the_first_cash_credit():
+    paid = date.today() - timedelta(days=200)
+    fetcher = _dividend_fetcher(
+        flows=[_dividend_flow(paid)],
+        events=[_dividend_event(paid)],
+        details=_dividend_details(paid),
+    )
+
+    result = await _classify_dividends(fetcher, min_date=paid - timedelta(days=1))
+
+    assert len(result["dividends"]) == 1
+    args = fetcher._client.get_financial_events.await_args.args
+    assert args == ("security-account", paid - timedelta(days=SETTLEMENT_MAX_DAYS))
+
+
+@pytest.mark.asyncio
+async def test_dividend_events_fall_back_to_the_recent_list_without_dates():
+    fetcher = _dividend_fetcher()
+    fetcher._client.get_financial_events = AsyncMock(
+        side_effect=[RuntimeError("bad params"), [_dividend_event()]]
+    )
+
+    result = await _classify_dividends(fetcher)
+
+    assert len(result["dividends"]) == 1
+    assert fetcher._client.get_financial_events.await_args.args == ("security-account",)
+
+
+@pytest.mark.asyncio
+async def test_dividends_no_longer_listed_keep_the_net_credited():
+    paid = date.today() - timedelta(days=60)
+    held = _dividend_flow(
+        paid,
+        reference="old-b2gold",
+        concept="B2GOLD CORPORATION @ 1233",
+        amount="14.42",
+    )
+    sold = _dividend_flow(paid, reference="old-sold", concept="SOLD LONG AGO @ 10")
+    recent = _dividend_flow(reference="recent", concept="B2GOLD CORPORATION @ 1233")
+    fetcher = _dividend_fetcher(flows=[held, sold, recent], events=[])
+    fetcher._client.get_security_account_details = AsyncMock(
+        return_value={
+            "securitiesAccountInvestments": {
+                "BROKER": {
+                    "investmentList": [
+                        {"investmentName": "B2GOLD CORPORATION", "isin": "CA11777Q2099"}
+                    ]
+                }
+            }
+        }
+    )
+
+    result = await _classify_dividends(fetcher, min_date=paid - timedelta(days=1))
+
+    # the recent credit waits for its event instead
+    [dividend] = result["dividends"]
+    assert dividend.isin == "CA11777Q2099"
+    assert dividend.name == "B2GOLD CORPORATION"
+    assert dividend.shares == Dezimal("1233")
+    assert dividend.amount == dividend.net_amount == Dezimal("14.42")
+    assert dividend.retentions == Dezimal(0)
+    assert dividend.linked_tx == "old-b2gold"
+
+
+@pytest.mark.asyncio
+async def test_unmatched_dividend_logs_the_nearest_events_without_amounts(caplog):
+    other = _dividend_event(toolDescription="OTHER SECURITY", amount="99.99")
+    fetcher = _dividend_fetcher(events=[other])
+
+    with caplog.at_level("INFO"):
+        result = await _classify_dividends(fetcher)
+
+    assert result["dividends"] == []
+    [line] = [
+        record.getMessage()
+        for record in caplog.records
+        if "nearest" in record.getMessage()
+    ]
+    assert "name='JPM GB EQ PR IN ACT UT E-U D'" in line
+    assert "'name': 'OTHER SECURITY'" in line
+    assert "'type': 'DE'" in line
+    assert "1 events" in line
+    for amount in ("99.99", "0.08"):
+        assert amount not in line
+
+
+@pytest.mark.asyncio
 async def test_dividends_require_paid_cash_and_reconcile_per_share_tax():
     fetcher = _dividend_fetcher(
         events=[
@@ -534,7 +649,10 @@ async def test_dividends_require_paid_cash_and_reconcile_per_share_tax():
     assert result["movements"][0].linked_tx == dividend.ref
     assert dividend.ref == "dividend:security-account:dividend-cash"
     fetcher._client.get_account_movements.assert_awaited_once()
-    fetcher._client.get_financial_events.assert_awaited_once_with("security-account")
+    fetcher._client.get_financial_events.assert_awaited_once()
+    assert fetcher._client.get_financial_events.await_args.args[0] == (
+        "security-account"
+    )
     fetcher._client.get_financial_event_details.assert_awaited_once_with(
         "security-account", "paid-event"
     )

@@ -146,6 +146,15 @@ SIGNATURE_APPROVAL_TIMEOUT_SECONDS = 120
 SIGNATURE_POLL_INTERVAL_SECONDS = 3
 INAPP_SIGNATURE_METHOD = "INAPP"
 SMS_SIGNATURE_METHOD = "OTP_SMS"
+DIVIDEND_LOG_NEAREST_EVENTS = 3
+# older credits with no event detail are kept with their net amount only
+NET_ONLY_DIVIDEND_MIN_AGE_DAYS = 30
+_DIVIDEND_TAX_SHARE_KEYS = (
+    "taxSharesMarketExpenses",
+    "taxSharesOriginWithholding",
+    "taxSharesDestinationWithholding",
+    "marketExpensesPercent",
+)
 OLD_TXS_SMS_CODE_LENGTH = 6
 PENDING_SIGNATURE_STATUS = "PENDING"
 COMPLETE_SIGNATURE_STATUS = "COMPLETE"
@@ -1060,34 +1069,54 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     def _map_dividend(
         self, securities_account_id: str, flow: dict, event: dict, details: dict
     ) -> Optional[StockTx]:
-        event_currency = details.get("eventCurrency")
-        if (
-            details.get("eventType") != "DE"
-            or details.get("originEmissionIsin") != event["isin"]
-            or not isinstance(event_currency, str)
-            or not event_currency
-            or details.get("originEmissionCurrency") != event_currency
-            or flow["currency"] != "EUR"
-            or self._dividend_name(details.get("toolDescription") or "")
-            != self._dividend_name(event["toolDescription"])
-            or (details.get("ticker") and details["ticker"] != event.get("ticker"))
-            or not self._dividend_dates(details)
-        ):
+        def reject(reason: str) -> None:
+            # tells which check an otherwise matching event failed, without amounts
+            self._log.info(
+                "MyInvestor dividend event %s not mapped to flow %s: %s",
+                event.get("eventId"),
+                flow.get("reference"),
+                reason,
+            )
             return None
+
+        event_currency = details.get("eventCurrency")
+        if details.get("eventType") != "DE":
+            return reject(f"details type {details.get('eventType')!r}")
+        if details.get("originEmissionIsin") != event["isin"]:
+            return reject("details ISIN differs from the event's")
+        if not isinstance(event_currency, str) or not event_currency:
+            return reject("details without event currency")
+        if details.get("originEmissionCurrency") != event_currency:
+            return reject(
+                f"emission currency {details.get('originEmissionCurrency')!r}"
+                f" differs from event currency {event_currency!r}"
+            )
+        if flow["currency"] != "EUR":
+            return reject(f"cash currency {flow['currency']!r}")
+        if self._dividend_name(
+            details.get("toolDescription") or ""
+        ) != self._dividend_name(event["toolDescription"]):
+            return reject("details name differs from the event's")
+        if details.get("ticker") and details["ticker"] != event.get("ticker"):
+            return reject("details ticker differs from the event's")
+        if not self._dividend_dates(details):
+            return reject(f"details without dates, keys {sorted(details)}")
         if not any(
             abs((flow_date - event_date).days) <= SETTLEMENT_MAX_DAYS
             for flow_date in self._dividend_dates(flow)
             for event_date in self._dividend_dates(details)
         ):
-            return None
+            return reject("details dates far from the cash flow")
         operation_ref = flow.get("operationRef") or ""
         if not isinstance(operation_ref, str):
-            return None
+            return reject("cash flow without operation reference")
         quantity_match = re.search(
             r"@\s+([0-9]+(?:\.[0-9]+)?)\s+[0-9]+\s*$", operation_ref
         )
         if operation_ref.count("@") != 1 or not quantity_match:
-            return None
+            return reject(
+                f"operation reference shaped {re.sub(r'[0-9]', '9', operation_ref)!r}"
+            )
         try:
             shares = Dezimal(quantity_match.group(1))
             gross_per_share = Dezimal(details["taxSharesMarketExpenses"])
@@ -1104,7 +1133,7 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 net_amount,
             )
             if not all(value.val.is_finite() for value in values):
-                return None
+                return reject("non finite tax shares")
             if (
                 shares <= 0
                 or gross_per_share <= 0
@@ -1113,7 +1142,12 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 or expense_rate != 0
                 or net_amount <= 0
             ):
-                return None
+                return reject(
+                    "unexpected signs: "
+                    f"gross>0={gross_per_share > 0} origin>=0={origin_tax >= 0} "
+                    f"destination>=0={destination_tax >= 0} "
+                    f"expenses==0={expense_rate == 0}"
+                )
             gross = gross_per_share * shares
             withholding = (origin_tax + destination_tax) * shares
             if event_currency != flow["currency"]:
@@ -1121,7 +1155,7 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     gross, withholding, net_amount
                 )
                 if not converted:
-                    return None
+                    return reject(f"no rate implied from {event_currency}")
                 amount, retentions = converted
             else:
                 amount = round(gross, 2)
@@ -1130,9 +1164,17 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     round(gross - withholding, 2) != net_amount
                     or amount != net_amount + retentions
                 ):
-                    return None
-        except (KeyError, TypeError, ValueError, ArithmeticError):
-            return None
+                    return reject("gross minus tax does not give the cash credited")
+        except KeyError as error:
+            return reject(f"details without {error}")
+        except (TypeError, ValueError, ArithmeticError) as error:
+            shapes = {
+                key: re.sub(r"[0-9]", "9", repr(details.get(key)))
+                for key in _DIVIDEND_TAX_SHARE_KEYS
+            }
+            return reject(
+                f"unreadable tax shares ({type(error).__name__}), shaped {shapes}"
+            )
         return StockTx(
             id=uuid4(),
             ref=self._dividend_ref(securities_account_id, flow["reference"]),
@@ -1176,10 +1218,8 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     ) -> list[StockTx]:
         if not flows:
             return []
-        try:
-            events = await self._client.get_financial_events(securities_account_id)
-        except Exception:
-            self._log.exception("Could not fetch MyInvestor dividend events")
+        events = await self._dividend_events(securities_account_id, flows)
+        if events is None:
             return []
         if not isinstance(events, list) or any(
             not isinstance(event, dict) for event in events
@@ -1189,11 +1229,15 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
         details_by_id = {}
         matches = {}
         event_uses = {}
+        matched_events: dict[str, int] = {}
         for flow in flows:
             candidates = []
             for event in events:
                 if not self._dividend_event_matches(flow, event):
                     continue
+                matched_events[flow["reference"]] = (
+                    matched_events.get(flow["reference"], 0) + 1
+                )
                 event_id = event["eventId"]
                 if event_id not in details_by_id:
                     try:
@@ -1219,20 +1263,165 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     event_uses[event_id] = event_uses.get(event_id, 0) + 1
             matches[flow["reference"]] = candidates
         dividends = []
+        unreconciled = []
+        flows_by_ref = {flow["reference"]: flow for flow in flows}
         for cash_ref, candidates in matches.items():
             if len(candidates) == 1:
                 event_id, dividend = candidates[0]
                 if dividend and event_uses[event_id] == 1:
                     dividends.append(dividend)
                     continue
+            flow = flows_by_ref[cash_ref]
+            if not any(dividend for _, dividend in candidates) and self._is_settled(
+                flow
+            ):
+                unreconciled.append(flow)
             self._log.warning(
                 "MyInvestor dividend flow %s could not be uniquely reconciled: "
                 "%d matching events, %d with a mapped dividend",
                 cash_ref,
-                len(candidates),
+                matched_events.get(cash_ref, 0),
                 sum(1 for _, dividend in candidates if dividend),
             )
+            if not matched_events.get(cash_ref):
+                self._log_nearest_events(flows_by_ref[cash_ref], events)
+        if unreconciled:
+            dividends += await self._net_only_dividends(
+                securities_account_id, unreconciled
+            )
         return dividends
+
+    async def _net_only_dividends(
+        self, securities_account_id: str, flows: list[dict]
+    ) -> list[StockTx]:
+        """Dividends MyInvestor no longer details, such as those older than
+        the events it lists, kept with what the cash credit tells: the net
+        amount and the shares held. The ISIN comes from the holding."""
+        isins = await self._held_isins_by_name(securities_account_id)
+        dividends = []
+        for flow in flows:
+            name = self._dividend_name(flow.get("concept"))
+            isin = isins.get(name)
+            shares_match = re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)\s*$", flow["concept"])
+            net_amount = Dezimal(flow["amount"])
+            if not isin or flow["currency"] != "EUR" or net_amount <= 0:
+                self._log.info(
+                    "MyInvestor dividend flow %s left as a cash credit: %s",
+                    flow["reference"],
+                    "no holding named like it" if not isin else "not a EUR credit",
+                )
+                continue
+            dividends.append(
+                StockTx(
+                    id=uuid4(),
+                    ref=self._dividend_ref(securities_account_id, flow["reference"]),
+                    name=flow["concept"].split("@")[0].strip(),
+                    amount=net_amount,
+                    net_amount=net_amount,
+                    currency=flow["currency"],
+                    type=TxType.DIVIDEND,
+                    date=self._account_tx_date(flow),
+                    entity=MY_INVESTOR,
+                    isin=isin,
+                    shares=Dezimal(shares_match.group(1)) if shares_match else None,
+                    price=Dezimal(0),
+                    fees=Dezimal(0),
+                    retentions=Dezimal(0),
+                    product_type=ProductType.STOCK_ETF,
+                    source=DataSource.REAL,
+                    linked_tx=flow["reference"],
+                )
+            )
+        return dividends
+
+    def _is_settled(self, flow: dict) -> bool:
+        # a recent credit may still get its event, which details gross and tax
+        dates = self._dividend_dates(flow)
+        return (
+            bool(dates)
+            and (date.today() - max(dates)).days > NET_ONLY_DIVIDEND_MIN_AGE_DAYS
+        )
+
+    async def _held_isins_by_name(self, securities_account_id: str) -> dict[str, str]:
+        try:
+            details = await self._client.get_security_account_details(
+                securities_account_id
+            )
+            broker = (details.get("securitiesAccountInvestments") or {}).get("BROKER")
+            return {
+                self._dividend_name(stock.get("investmentName")): stock["isin"]
+                for stock in (broker or {}).get("investmentList") or []
+                if stock.get("isin") and stock.get("investmentName")
+            }
+        except Exception:
+            self._log.exception("Could not read MyInvestor holdings for dividends")
+            return {}
+
+    async def _dividend_events(
+        self, securities_account_id: str, flows: list[dict]
+    ) -> Optional[list]:
+        # without dates MyInvestor only lists recent events, so older dividends
+        # are asked from the first cash credit on
+        first_day = min(
+            (day for flow in flows for day in self._dividend_dates(flow)), default=None
+        )
+        if first_day is not None:
+            try:
+                events = await self._client.get_financial_events(
+                    securities_account_id,
+                    first_day - timedelta(days=SETTLEMENT_MAX_DAYS),
+                )
+                self._log.info(
+                    "MyInvestor listed %s dividend events from %s",
+                    len(events) if isinstance(events, list) else "no",
+                    first_day,
+                )
+                return events
+            except Exception:
+                self._log.warning(
+                    "MyInvestor dividend events by date failed, asking without dates",
+                    exc_info=True,
+                )
+        try:
+            return await self._client.get_financial_events(securities_account_id)
+        except Exception:
+            self._log.exception("Could not fetch MyInvestor dividend events")
+            return None
+
+    def _log_nearest_events(self, flow: dict, events: list[dict]) -> None:
+        # Shows how the events MyInvestor returns differ from an unmatched cash
+        # flow; only security names, types and dates, never amounts
+        flow_dates = self._dividend_dates(flow)
+        if not flow_dates:
+            return
+
+        def distance(event: dict) -> int:
+            event_dates = self._dividend_dates(event)
+            if not event_dates:
+                return 10**6
+            return min(
+                abs((flow_date - event_date).days)
+                for flow_date in flow_dates
+                for event_date in event_dates
+            )
+
+        nearest = sorted(events, key=distance)[:DIVIDEND_LOG_NEAREST_EVENTS]
+        self._log.info(
+            "MyInvestor dividend flow name=%r dates=%s; %d events, nearest: %s",
+            self._dividend_name(flow.get("concept")),
+            [day.isoformat() for day in flow_dates],
+            len(events),
+            [
+                {
+                    "type": event.get("eventType"),
+                    "status": event.get("eventStatus"),
+                    "name": self._dividend_name(event.get("toolDescription")),
+                    "dates": [day.isoformat() for day in self._dividend_dates(event)],
+                    "keys": sorted(event),
+                }
+                for event in nearest
+            ],
+        )
 
     async def fetch_accounts(self) -> list[tuple[dict, Account, dict | None]]:
         accounts = await self._get_active_owned_accounts()
