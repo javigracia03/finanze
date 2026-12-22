@@ -2233,7 +2233,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             if quality == GainsQuality.COMPLETE:
                 quality = GainsQuality.ESTIMATED
         xirr: Optional[Dezimal] = None
-        annualized_xirr: Optional[Dezimal] = None
+        cumulative_xirr: Optional[Dezimal] = None
         not_applicable_reasons: list[GainsNotApplicableReason] = []
         if len(points) >= 2:
             if GainsFlowProvenance.UNKNOWN in provenance:
@@ -2242,20 +2242,20 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 )
             else:
                 xirr = self._xirr(points, daily_net_flows)
-                annualized_xirr = self._annualized_xirr(xirr, points)
+                cumulative_xirr = self._cumulative_xirr(xirr, points)
         return GainsTimeline(
             currency=query.base_currency,
             points=points,
             quality=quality,
             xirr=xirr,
-            annualized_xirr=annualized_xirr,
+            cumulative_xirr=cumulative_xirr,
             opening_value=opening_total if bounded else None,
             warnings=warnings,
             not_applicable_reasons=not_applicable_reasons,
         )
 
     @staticmethod
-    def _annualized_xirr(
+    def _cumulative_xirr(
         xirr: Optional[Dezimal], points: list[GainsTimelinePoint]
     ) -> Optional[Dezimal]:
         if xirr is None:
@@ -6284,7 +6284,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 quality=timeline.quality,
                 basis_status=timeline.basis_status,
                 xirr=timeline.xirr,
-                annualized_xirr=timeline.annualized_xirr,
+                cumulative_xirr=timeline.cumulative_xirr,
                 opening_value=timeline.opening_value,
                 warnings=timeline.warnings,
                 not_applicable_reasons=timeline.not_applicable_reasons,
@@ -6318,7 +6318,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             quality=timeline.quality,
             basis_status=timeline.basis_status,
             xirr=timeline.xirr,
-            annualized_xirr=timeline.annualized_xirr,
+            cumulative_xirr=timeline.cumulative_xirr,
             opening_value=timeline.opening_value,
             warnings=timeline.warnings,
             not_applicable_reasons=timeline.not_applicable_reasons,

@@ -434,9 +434,9 @@ class MobileBackgroundApp:
             "quality": result.quality.value,
             "basis_status": result.basis_status.value,
             "xirr": float(result.xirr) if result.xirr is not None else None,
-            "annualized_xirr": (
-                float(result.annualized_xirr)
-                if result.annualized_xirr is not None
+            "cumulative_xirr": (
+                float(result.cumulative_xirr)
+                if result.cumulative_xirr is not None
                 else None
             ),
             "opening_value": (
