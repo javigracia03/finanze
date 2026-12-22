@@ -508,6 +508,20 @@ async def test_dividend_reconciles_when_the_concept_shows_the_shares_held():
 
 
 @pytest.mark.asyncio
+async def test_a_matching_event_tells_why_it_was_not_mapped(caplog):
+    fetcher = _dividend_fetcher(details=_dividend_details(marketExpensesPercent="0.5"))
+
+    with caplog.at_level("INFO"):
+        result = await _classify_dividends(fetcher)
+
+    assert result["dividends"] == []
+    assert "not mapped to flow dividend-cash: unexpected signs" in caplog.text
+    assert "expenses==0=False" in caplog.text
+    assert "1 matching events, 0 with a mapped dividend" in caplog.text
+    assert "0.0992" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_unmatched_dividend_logs_the_nearest_events_without_amounts(caplog):
     other = _dividend_event(toolDescription="OTHER SECURITY", amount="99.99")
     fetcher = _dividend_fetcher(events=[other])

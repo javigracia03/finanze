@@ -1061,34 +1061,54 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     def _map_dividend(
         self, securities_account_id: str, flow: dict, event: dict, details: dict
     ) -> Optional[StockTx]:
-        event_currency = details.get("eventCurrency")
-        if (
-            details.get("eventType") != "DE"
-            or details.get("originEmissionIsin") != event["isin"]
-            or not isinstance(event_currency, str)
-            or not event_currency
-            or details.get("originEmissionCurrency") != event_currency
-            or flow["currency"] != "EUR"
-            or self._dividend_name(details.get("toolDescription") or "")
-            != self._dividend_name(event["toolDescription"])
-            or (details.get("ticker") and details["ticker"] != event.get("ticker"))
-            or not self._dividend_dates(details)
-        ):
+        def reject(reason: str) -> None:
+            # tells which check an otherwise matching event failed, without amounts
+            self._log.info(
+                "MyInvestor dividend event %s not mapped to flow %s: %s",
+                event.get("eventId"),
+                flow.get("reference"),
+                reason,
+            )
             return None
+
+        event_currency = details.get("eventCurrency")
+        if details.get("eventType") != "DE":
+            return reject(f"details type {details.get('eventType')!r}")
+        if details.get("originEmissionIsin") != event["isin"]:
+            return reject("details ISIN differs from the event's")
+        if not isinstance(event_currency, str) or not event_currency:
+            return reject("details without event currency")
+        if details.get("originEmissionCurrency") != event_currency:
+            return reject(
+                f"emission currency {details.get('originEmissionCurrency')!r}"
+                f" differs from event currency {event_currency!r}"
+            )
+        if flow["currency"] != "EUR":
+            return reject(f"cash currency {flow['currency']!r}")
+        if self._dividend_name(
+            details.get("toolDescription") or ""
+        ) != self._dividend_name(event["toolDescription"]):
+            return reject("details name differs from the event's")
+        if details.get("ticker") and details["ticker"] != event.get("ticker"):
+            return reject("details ticker differs from the event's")
+        if not self._dividend_dates(details):
+            return reject(f"details without dates, keys {sorted(details)}")
         if not any(
             abs((flow_date - event_date).days) <= SETTLEMENT_MAX_DAYS
             for flow_date in self._dividend_dates(flow)
             for event_date in self._dividend_dates(details)
         ):
-            return None
+            return reject("details dates far from the cash flow")
         operation_ref = flow.get("operationRef") or ""
         if not isinstance(operation_ref, str):
-            return None
+            return reject("cash flow without operation reference")
         quantity_match = re.search(
             r"@\s+([0-9]+(?:\.[0-9]+)?)\s+[0-9]+\s*$", operation_ref
         )
         if operation_ref.count("@") != 1 or not quantity_match:
-            return None
+            return reject(
+                f"operation reference shaped {re.sub(r'[0-9]', '9', operation_ref)!r}"
+            )
         try:
             shares = Dezimal(quantity_match.group(1))
             gross_per_share = Dezimal(details["taxSharesMarketExpenses"])
@@ -1105,7 +1125,7 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 net_amount,
             )
             if not all(value.val.is_finite() for value in values):
-                return None
+                return reject("non finite tax shares")
             if (
                 shares <= 0
                 or gross_per_share <= 0
@@ -1114,7 +1134,12 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 or expense_rate != 0
                 or net_amount <= 0
             ):
-                return None
+                return reject(
+                    "unexpected signs: "
+                    f"gross>0={gross_per_share > 0} origin>=0={origin_tax >= 0} "
+                    f"destination>=0={destination_tax >= 0} "
+                    f"expenses==0={expense_rate == 0}"
+                )
             gross = gross_per_share * shares
             withholding = (origin_tax + destination_tax) * shares
             if event_currency != flow["currency"]:
@@ -1122,7 +1147,7 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     gross, withholding, net_amount
                 )
                 if not converted:
-                    return None
+                    return reject(f"no rate implied from {event_currency}")
                 amount, retentions = converted
             else:
                 amount = round(gross, 2)
@@ -1131,9 +1156,11 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     round(gross - withholding, 2) != net_amount
                     or amount != net_amount + retentions
                 ):
-                    return None
-        except (KeyError, TypeError, ValueError, ArithmeticError):
-            return None
+                    return reject("gross minus tax does not give the cash credited")
+        except KeyError as error:
+            return reject(f"details without {error}")
+        except (TypeError, ValueError, ArithmeticError) as error:
+            return reject(f"unreadable tax shares ({type(error).__name__})")
         return StockTx(
             id=uuid4(),
             ref=self._dividend_ref(securities_account_id, flow["reference"]),
@@ -1190,11 +1217,15 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
         details_by_id = {}
         matches = {}
         event_uses = {}
+        matched_events: dict[str, int] = {}
         for flow in flows:
             candidates = []
             for event in events:
                 if not self._dividend_event_matches(flow, event):
                     continue
+                matched_events[flow["reference"]] = (
+                    matched_events.get(flow["reference"], 0) + 1
+                )
                 event_id = event["eventId"]
                 if event_id not in details_by_id:
                     try:
@@ -1231,10 +1262,10 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 "MyInvestor dividend flow %s could not be uniquely reconciled: "
                 "%d matching events, %d with a mapped dividend",
                 cash_ref,
-                len(candidates),
+                matched_events.get(cash_ref, 0),
                 sum(1 for _, dividend in candidates if dividend),
             )
-            if not candidates:
+            if not matched_events.get(cash_ref):
                 self._log_nearest_events(flows_by_ref[cash_ref], events)
         return dividends
 
