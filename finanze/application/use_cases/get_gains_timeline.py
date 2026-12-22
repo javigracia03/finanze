@@ -4027,6 +4027,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         ):
             return {}
         upper = min(query.to_date or yesterday, yesterday)
+        broker_tickers = self._broker_tickers(flows, snapshots)
         potential_replay, _ = self._replay_windows(
             flows, snapshots, query, yesterday, collect_days=False
         )
@@ -4077,6 +4078,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     instrument_type,
                     name=flow.name if flow is not None else None,
                     currency=identity[3],
+                    ticker=broker_tickers.get((identity[2], identity[3])),
                 ),
             )
             existing = snapshot_windows.get(identity[2])
@@ -4134,7 +4136,10 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 snapshot_requests.setdefault(
                     asset_key,
                     InstrumentHistoryLoader.request_for(
-                        asset_key, instrument_type, currency=valuation.currency
+                        asset_key,
+                        instrument_type,
+                        currency=valuation.currency,
+                        ticker=broker_tickers.get((asset_key, valuation.currency)),
                     ),
                 )
                 existing = snapshot_windows.get(asset_key)
@@ -4198,11 +4203,13 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             else:
                 continue
             if instrument_key not in requests:
+                currency = currencies_by_key.get(instrument_key)
                 requests[instrument_key] = InstrumentHistoryLoader.request_for(
                     asset_key,
                     instrument_type,
                     names_by_key.get(instrument_key),
-                    currencies_by_key.get(instrument_key),
+                    currency,
+                    broker_tickers.get((asset_key, currency)),
                 )
             # a position still held after its last flow has to stay priced for
             # the rest of the replay instead of freezing at that day
@@ -4268,6 +4275,22 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             for key, points in history_points.items()
         }
         return prices
+
+    @staticmethod
+    def _broker_tickers(
+        flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> dict[tuple[str, str], str]:
+        tickers: dict[tuple[str, str], str] = {}
+        for flow in flows:
+            if flow.product_type == ProductType.STOCK_ETF and flow.ticker:
+                tickers.setdefault((flow.asset_key, flow.currency), flow.ticker)
+        for snapshot in snapshots:
+            for valuation in snapshot.valuations:
+                if valuation.product_type == ProductType.STOCK_ETF and valuation.ticker:
+                    tickers.setdefault(
+                        (valuation.asset_key, valuation.currency), valuation.ticker
+                    )
+        return tickers
 
     def _net_quantity_is_zero(self, flows) -> bool:
         quantity = Dezimal(0)
