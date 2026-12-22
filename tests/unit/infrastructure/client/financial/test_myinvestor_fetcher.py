@@ -522,6 +522,19 @@ async def test_a_matching_event_tells_why_it_was_not_mapped(caplog):
 
 
 @pytest.mark.asyncio
+async def test_unreadable_tax_shares_log_their_shape_without_digits(caplog):
+    fetcher = _dividend_fetcher(
+        details=_dividend_details(taxSharesMarketExpenses="0,0992")
+    )
+
+    with caplog.at_level("INFO"):
+        await _classify_dividends(fetcher)
+
+    assert "'taxSharesMarketExpenses': \"'9,9999'\"" in caplog.text
+    assert "0,0992" not in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_unmatched_dividend_logs_the_nearest_events_without_amounts(caplog):
     other = _dividend_event(toolDescription="OTHER SECURITY", amount="99.99")
     fetcher = _dividend_fetcher(events=[other])

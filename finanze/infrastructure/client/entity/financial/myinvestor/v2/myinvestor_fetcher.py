@@ -147,6 +147,12 @@ SIGNATURE_POLL_INTERVAL_SECONDS = 3
 INAPP_SIGNATURE_METHOD = "INAPP"
 SMS_SIGNATURE_METHOD = "OTP_SMS"
 DIVIDEND_LOG_NEAREST_EVENTS = 3
+_DIVIDEND_TAX_SHARE_KEYS = (
+    "taxSharesMarketExpenses",
+    "taxSharesOriginWithholding",
+    "taxSharesDestinationWithholding",
+    "marketExpensesPercent",
+)
 OLD_TXS_SMS_CODE_LENGTH = 6
 PENDING_SIGNATURE_STATUS = "PENDING"
 COMPLETE_SIGNATURE_STATUS = "COMPLETE"
@@ -1160,7 +1166,13 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
         except KeyError as error:
             return reject(f"details without {error}")
         except (TypeError, ValueError, ArithmeticError) as error:
-            return reject(f"unreadable tax shares ({type(error).__name__})")
+            shapes = {
+                key: re.sub(r"[0-9]", "9", repr(details.get(key)))
+                for key in _DIVIDEND_TAX_SHARE_KEYS
+            }
+            return reject(
+                f"unreadable tax shares ({type(error).__name__}), shaped {shapes}"
+            )
         return StockTx(
             id=uuid4(),
             ref=self._dividend_ref(securities_account_id, flow["reference"]),
