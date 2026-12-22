@@ -138,7 +138,9 @@ _CUSTODY_TRANSFER_TYPES = {
 }
 _AssetIdentity = tuple[str, ProductType, str, str, str, str, str]
 _InstrumentKey = tuple[ProductType, str]
-_PriceHistory = dict[_InstrumentKey, dict[date, Dezimal]]
+# the same instrument held in two currencies is priced from two listings
+_PriceKey = tuple[ProductType, str, str]
+_PriceHistory = dict[_PriceKey, dict[date, Dezimal]]
 _HistoricRates = dict[CommodityType, Optional[HistoricMetalRates]]
 # after the metal in a metal group's asset key, which no name can hold
 _METAL_GROUP_SEPARATOR = "\u001f"
@@ -1582,7 +1584,12 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     # the book amount is already the exact figure
                     and (position.quantity is None or position.quantity > 0)
                     and not self._has_replay_price(
-                        identity[1], identity[2], position, day, history_by_key
+                        identity[1],
+                        identity[2],
+                        identity[3],
+                        position,
+                        day,
+                        history_by_key,
                     )
                 ):
                     day_estimated = True
@@ -3832,7 +3839,9 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 and quantity > 0
                 and flow.product_type in {ProductType.STOCK_ETF, ProductType.FUND}
             ):
-                prices = history_by_key.get((flow.product_type, flow.asset_key))
+                prices = history_by_key.get(
+                    (flow.product_type, flow.asset_key, flow.currency)
+                )
                 price = self._price_at(prices, flow.moment.date()) if prices else None
             if price is None:
                 if flow.transaction_type == TxType.TRANSFER_OUT:
@@ -4165,11 +4174,10 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         if not replay_windows:
             return {}
 
-        requests: dict[_InstrumentKey, InstrumentDataRequest] = {}
-        windows_by_key: dict[_InstrumentKey, tuple[date, date]] = {}
+        requests: dict[_PriceKey, InstrumentDataRequest] = {}
+        windows_by_key: dict[_PriceKey, tuple[date, date]] = {}
         split_windows_by_key: dict[_InstrumentKey, tuple[date, date]] = {}
         names_by_key: dict[_InstrumentKey, str] = {}
-        currencies_by_key: dict[_InstrumentKey, str] = {}
         etf_keys: set[_InstrumentKey] = set()
         flows_by_identity: dict[
             tuple[str, ProductType, str, str, str], list[GainsFlow]
@@ -4182,16 +4190,15 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             instrument_key = (flow.product_type, flow.asset_key)
             if flow.name and instrument_key not in names_by_key:
                 names_by_key[instrument_key] = flow.name
-            if flow.currency and instrument_key not in currencies_by_key:
-                currencies_by_key[instrument_key] = flow.currency
             if flow.equity_type == EquityType.ETF:
                 etf_keys.add(instrument_key)
             flows_by_identity[self._identity_key(self._flow_identity(flow))].append(
                 flow
             )
         for identity, (first_day, last_day, tail_end) in replay_windows.items():
-            product_type, asset_key = identity[1], identity[2]
+            product_type, asset_key, currency = identity[1], identity[2], identity[3]
             instrument_key = (product_type, asset_key)
+            price_key = (product_type, asset_key, currency)
             if product_type == ProductType.FUND:
                 instrument_type = InstrumentType.MUTUAL_FUND
             elif product_type == ProductType.STOCK_ETF:
@@ -4202,9 +4209,8 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 )
             else:
                 continue
-            if instrument_key not in requests:
-                currency = currencies_by_key.get(instrument_key)
-                requests[instrument_key] = InstrumentHistoryLoader.request_for(
+            if price_key not in requests:
+                requests[price_key] = InstrumentHistoryLoader.request_for(
                     asset_key,
                     instrument_type,
                     names_by_key.get(instrument_key),
@@ -4220,11 +4226,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 )
                 else max(last_day, min(tail_end, upper))
             )
-            current = windows_by_key.get(instrument_key)
+            current = windows_by_key.get(price_key)
             if current is None:
-                windows_by_key[instrument_key] = (first_day, priced_until)
+                windows_by_key[price_key] = (first_day, priced_until)
             else:
-                windows_by_key[instrument_key] = (
+                windows_by_key[price_key] = (
                     min(current[0], first_day),
                     max(current[1], priced_until),
                 )
@@ -4237,25 +4243,24 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         if not requests:
             return {}
 
-        history_points: dict[_InstrumentKey, list] = {}
-        for instrument_key, request in requests.items():
-            product_type, asset_key = instrument_key
-            window_start, window_end = windows_by_key[instrument_key]
+        history_points: dict[_PriceKey, list] = {}
+        for price_key, request in requests.items():
+            product_type, asset_key, currency = price_key
+            window_start, window_end = windows_by_key[price_key]
             points = await self._history.history(
-                InstrumentHistoryLoader.price_key(product_type, asset_key),
+                InstrumentHistoryLoader.price_key(product_type, asset_key, currency),
                 request,
                 window_start,
                 window_end,
                 yesterday,
             )
             if points:
-                history_points[instrument_key] = points
+                history_points[price_key] = points
         if history_points:
-            remaining_requests = {
-                key[1]: request
-                for key, request in requests.items()
-                if key[0] == ProductType.STOCK_ETF and key[1] not in snapshot_requests
-            }
+            remaining_requests: dict[str, InstrumentDataRequest] = {}
+            for key, request in requests.items():
+                if key[0] == ProductType.STOCK_ETF and key[1] not in snapshot_requests:
+                    remaining_requests.setdefault(key[1], request)
             remaining_windows = {
                 key[1]: window
                 for key, window in split_windows_by_key.items()
@@ -4504,7 +4509,9 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             and history_by_key
             and snapshot.product_type in {ProductType.STOCK_ETF, ProductType.FUND}
         ):
-            prices = history_by_key.get((snapshot.product_type, snapshot.asset_key))
+            prices = history_by_key.get(
+                (snapshot.product_type, snapshot.asset_key, snapshot.currency)
+            )
             if prices:
                 price = self._price_at(prices, day)
                 if price is not None:
@@ -4522,6 +4529,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         cls,
         product_type: ProductType,
         asset_key: str,
+        currency: str,
         position: _ReplayPosition,
         day: date,
         history_by_key: Optional[_PriceHistory],
@@ -4533,7 +4541,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             or position.quantity <= 0
         ):
             return False
-        prices = history_by_key.get((product_type, asset_key))
+        prices = history_by_key.get((product_type, asset_key, currency))
         return bool(prices) and cls._price_at(prices, day) is not None
 
     def _replay_valuation(
@@ -4562,7 +4570,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             and position.quantity is not None
             and position.quantity > 0
         ):
-            prices = history_by_key.get((product_type, asset_key))
+            prices = history_by_key.get((product_type, asset_key, currency))
             if prices:
                 price = self._price_at(prices, day)
                 if price is not None:

@@ -118,7 +118,9 @@ class GetInstrumentPriceImpl(GetInstrumentPrice):
         yesterday = today - timedelta(days=1)
         earliest = request.day - timedelta(days=PRICE_MAX_STALENESS_DAYS)
         points = await self._history.history(
-            InstrumentHistoryLoader.price_key(request.product_type, asset_key),
+            InstrumentHistoryLoader.price_key(
+                request.product_type, asset_key, currency
+            ),
             data_request,
             earliest,
             yesterday,
