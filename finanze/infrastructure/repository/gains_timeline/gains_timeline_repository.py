@@ -1,3 +1,4 @@
+import json
 from collections import defaultdict
 from dataclasses import replace
 from datetime import date, datetime
@@ -221,6 +222,19 @@ class GainsTimelineSQLRepository(GainsTimelinePort):
             row["source"],
         )
         return matched.key if matched is not None else None
+
+    async def get_crypto_external_ids(self) -> dict[str, dict[str, str]]:
+        async with self._db_client.read() as cursor:
+            await cursor.execute(GainsTimelineQueries.GET_CRYPTO_EXTERNAL_IDS.value)
+            rows = await cursor.fetchall()
+        external_ids: dict[str, dict[str, str]] = {}
+        for row in rows:
+            if not row["asset_key"] or not row["external_ids"]:
+                continue
+            ids = json.loads(row["external_ids"])
+            if ids:
+                external_ids.setdefault(row["asset_key"], ids)
+        return external_ids
 
     async def get_split_ratios(
         self, assets: list[GainsAssetFilter]

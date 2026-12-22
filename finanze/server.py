@@ -995,6 +995,7 @@ class FinanzeServer:
             auto_contrib_repository, entity_repository
         )
         get_historic = GetHistoricImpl(historic_repository, entity_repository)
+        crypto_price_history = CryptoPriceHistoryAdapter()
         get_gains_timeline = GetGainsTimelineImpl(
             gains_timeline_repository,
             exchange_rate_storage,
@@ -1003,6 +1004,7 @@ class FinanzeServer:
             instrument_provider,
             instrument_price_history_repository,
             historic_exchange_rate_provider=historic_exchange_rate_client,
+            crypto_price_history=crypto_price_history,
         )
         get_networth_timeline = GetNetworthTimelineImpl(
             networth_timeline_repository,
@@ -1130,7 +1132,7 @@ class FinanzeServer:
             instrument_info_provider=instrument_provider,
             historic_exchange_rate_provider=historic_exchange_rate_client,
             gains_timeline_port=gains_timeline_repository,
-            crypto_price_history=CryptoPriceHistoryAdapter(),
+            crypto_price_history=crypto_price_history,
         )
         get_commodity_price = GetCommodityPriceImpl(
             metal_history_client, historic_exchange_rate_client

@@ -15,3 +15,12 @@ class CryptoPriceHistoryProvider(metaclass=abc.ABCMeta):
         do not agree. Raises InstrumentProviderUnavailable when they failed, so
         that nothing is learnt from it."""
         raise NotImplementedError
+
+    @abc.abstractmethod
+    async def get_closes(
+        self, external_ids: dict[str, str], from_date: date, to_date: date
+    ) -> list[CryptoDailyClose]:
+        """The closes it knows of every day between both dates, in dollars and
+        in date order. Raises InstrumentProviderUnavailable when the providers
+        failed."""
+        raise NotImplementedError
