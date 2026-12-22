@@ -1009,11 +1009,13 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     def _map_dividend(
         self, securities_account_id: str, flow: dict, event: dict, details: dict
     ) -> Optional[StockTx]:
+        event_currency = details.get("eventCurrency")
         if (
             details.get("eventType") != "DE"
             or details.get("originEmissionIsin") != event["isin"]
-            or details.get("eventCurrency") != flow["currency"]
-            or details.get("originEmissionCurrency") != flow["currency"]
+            or not isinstance(event_currency, str)
+            or not event_currency
+            or details.get("originEmissionCurrency") != event_currency
             or flow["currency"] != "EUR"
             or self._dividend_name(details.get("toolDescription") or "")
             != self._dividend_name(event["toolDescription"])
@@ -1063,13 +1065,21 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 return None
             gross = gross_per_share * shares
             withholding = (origin_tax + destination_tax) * shares
-            amount = round(gross, 2)
-            retentions = round(withholding, 2)
-            if (
-                round(gross - withholding, 2) != net_amount
-                or amount != net_amount + retentions
-            ):
-                return None
+            if event_currency != flow["currency"]:
+                converted = self._foreign_dividend_amounts(
+                    gross, withholding, net_amount
+                )
+                if not converted:
+                    return None
+                amount, retentions = converted
+            else:
+                amount = round(gross, 2)
+                retentions = round(withholding, 2)
+                if (
+                    round(gross - withholding, 2) != net_amount
+                    or amount != net_amount + retentions
+                ):
+                    return None
         except (KeyError, TypeError, ValueError, ArithmeticError):
             return None
         return StockTx(
@@ -1093,6 +1103,22 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
             source=DataSource.REAL,
             linked_tx=flow["reference"],
         )
+
+    @staticmethod
+    def _foreign_dividend_amounts(
+        gross: Dezimal, withholding: Dezimal, net_amount: Dezimal
+    ) -> Optional[tuple[Dezimal, Dezimal]]:
+        # The EUR cash credit is authoritative and MyInvestor exposes no FX rate,
+        # so the rate is implied from it; retentions absorb the rounding so that
+        # amount == net_amount + retentions holds exactly.
+        net = gross - withholding
+        if net <= 0:
+            return None
+        exchange_rate = net_amount / net
+        if not exchange_rate.val.is_finite() or exchange_rate <= 0:
+            return None
+        amount = round(gross * exchange_rate, 2)
+        return amount, amount - net_amount
 
     async def _fetch_dividends(
         self, securities_account_id: str, flows: list[dict]
