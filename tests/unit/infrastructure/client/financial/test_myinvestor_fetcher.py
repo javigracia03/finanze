@@ -565,6 +565,36 @@ async def test_dividend_events_fall_back_to_the_recent_list_without_dates():
 
 
 @pytest.mark.asyncio
+async def test_dividends_no_longer_listed_keep_the_net_credited():
+    held = _dividend_flow(
+        reference="old-b2gold", concept="B2GOLD CORPORATION @ 1233", amount="14.42"
+    )
+    sold = _dividend_flow(reference="old-sold", concept="SOLD LONG AGO @ 10")
+    fetcher = _dividend_fetcher(flows=[held, sold], events=[])
+    fetcher._client.get_security_account_details = AsyncMock(
+        return_value={
+            "securitiesAccountInvestments": {
+                "BROKER": {
+                    "investmentList": [
+                        {"investmentName": "B2GOLD CORPORATION", "isin": "CA11777Q2099"}
+                    ]
+                }
+            }
+        }
+    )
+
+    result = await _classify_dividends(fetcher)
+
+    [dividend] = result["dividends"]
+    assert dividend.isin == "CA11777Q2099"
+    assert dividend.name == "B2GOLD CORPORATION"
+    assert dividend.shares == Dezimal("1233")
+    assert dividend.amount == dividend.net_amount == Dezimal("14.42")
+    assert dividend.retentions == Dezimal(0)
+    assert dividend.linked_tx == "old-b2gold"
+
+
+@pytest.mark.asyncio
 async def test_unmatched_dividend_logs_the_nearest_events_without_amounts(caplog):
     other = _dividend_event(toolDescription="OTHER SECURITY", amount="99.99")
     fetcher = _dividend_fetcher(events=[other])

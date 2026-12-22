@@ -1261,6 +1261,7 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     event_uses[event_id] = event_uses.get(event_id, 0) + 1
             matches[flow["reference"]] = candidates
         dividends = []
+        unreconciled = []
         flows_by_ref = {flow["reference"]: flow for flow in flows}
         for cash_ref, candidates in matches.items():
             if len(candidates) == 1:
@@ -1268,6 +1269,8 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 if dividend and event_uses[event_id] == 1:
                     dividends.append(dividend)
                     continue
+            if not any(dividend for _, dividend in candidates):
+                unreconciled.append(flows_by_ref[cash_ref])
             self._log.warning(
                 "MyInvestor dividend flow %s could not be uniquely reconciled: "
                 "%d matching events, %d with a mapped dividend",
@@ -1277,7 +1280,69 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
             )
             if not matched_events.get(cash_ref):
                 self._log_nearest_events(flows_by_ref[cash_ref], events)
+        if unreconciled:
+            dividends += await self._net_only_dividends(
+                securities_account_id, unreconciled
+            )
         return dividends
+
+    async def _net_only_dividends(
+        self, securities_account_id: str, flows: list[dict]
+    ) -> list[StockTx]:
+        """Dividends MyInvestor no longer details, such as those older than
+        the events it lists, kept with what the cash credit tells: the net
+        amount and the shares held. The ISIN comes from the holding."""
+        isins = await self._held_isins_by_name(securities_account_id)
+        dividends = []
+        for flow in flows:
+            name = self._dividend_name(flow.get("concept"))
+            isin = isins.get(name)
+            shares_match = re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)\s*$", flow["concept"])
+            net_amount = Dezimal(flow["amount"])
+            if not isin or flow["currency"] != "EUR" or net_amount <= 0:
+                self._log.info(
+                    "MyInvestor dividend flow %s left as a cash credit: %s",
+                    flow["reference"],
+                    "no holding named like it" if not isin else "not a EUR credit",
+                )
+                continue
+            dividends.append(
+                StockTx(
+                    id=uuid4(),
+                    ref=self._dividend_ref(securities_account_id, flow["reference"]),
+                    name=flow["concept"].split("@")[0].strip(),
+                    amount=net_amount,
+                    net_amount=net_amount,
+                    currency=flow["currency"],
+                    type=TxType.DIVIDEND,
+                    date=self._account_tx_date(flow),
+                    entity=MY_INVESTOR,
+                    isin=isin,
+                    shares=Dezimal(shares_match.group(1)) if shares_match else None,
+                    price=Dezimal(0),
+                    fees=Dezimal(0),
+                    retentions=Dezimal(0),
+                    product_type=ProductType.STOCK_ETF,
+                    source=DataSource.REAL,
+                    linked_tx=flow["reference"],
+                )
+            )
+        return dividends
+
+    async def _held_isins_by_name(self, securities_account_id: str) -> dict[str, str]:
+        try:
+            details = await self._client.get_security_account_details(
+                securities_account_id
+            )
+        except Exception:
+            self._log.exception("Could not read MyInvestor holdings for dividends")
+            return {}
+        broker = (details.get("securitiesAccountInvestments") or {}).get("BROKER")
+        return {
+            self._dividend_name(stock.get("investmentName")): stock["isin"]
+            for stock in (broker or {}).get("investmentList") or []
+            if stock.get("isin") and stock.get("investmentName")
+        }
 
     async def _dividend_events(
         self, securities_account_id: str, flows: list[dict]
