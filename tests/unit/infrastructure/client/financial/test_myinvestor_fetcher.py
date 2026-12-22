@@ -10,6 +10,7 @@ from domain.entity_login import LoginConfirmationType, LoginResultCode, TwoFacto
 from domain.fetch_pointer import FetchPointer, FetchPointerContext
 from domain.fetch_result import FetchOptions, FetchStage
 from domain.global_position import Account, AccountType, CardType
+from domain.settlement import SETTLEMENT_MAX_DAYS
 from domain.transactions import TxType
 from infrastructure.client.entity.financial.myinvestor.v2 import (
     myinvestor_fetcher as myinvestor_module,
@@ -535,6 +536,35 @@ async def test_unreadable_tax_shares_log_their_shape_without_digits(caplog):
 
 
 @pytest.mark.asyncio
+async def test_dividend_events_are_asked_from_the_first_cash_credit():
+    paid = date.today() - timedelta(days=200)
+    fetcher = _dividend_fetcher(
+        flows=[_dividend_flow(paid)],
+        events=[_dividend_event(paid)],
+        details=_dividend_details(paid),
+    )
+
+    result = await _classify_dividends(fetcher, min_date=paid - timedelta(days=1))
+
+    assert len(result["dividends"]) == 1
+    args = fetcher._client.get_financial_events.await_args.args
+    assert args == ("security-account", paid - timedelta(days=SETTLEMENT_MAX_DAYS))
+
+
+@pytest.mark.asyncio
+async def test_dividend_events_fall_back_to_the_recent_list_without_dates():
+    fetcher = _dividend_fetcher()
+    fetcher._client.get_financial_events = AsyncMock(
+        side_effect=[RuntimeError("bad params"), [_dividend_event()]]
+    )
+
+    result = await _classify_dividends(fetcher)
+
+    assert len(result["dividends"]) == 1
+    assert fetcher._client.get_financial_events.await_args.args == ("security-account",)
+
+
+@pytest.mark.asyncio
 async def test_unmatched_dividend_logs_the_nearest_events_without_amounts(caplog):
     other = _dividend_event(toolDescription="OTHER SECURITY", amount="99.99")
     fetcher = _dividend_fetcher(events=[other])
@@ -583,7 +613,10 @@ async def test_dividends_require_paid_cash_and_reconcile_per_share_tax():
     assert result["movements"][0].linked_tx == dividend.ref
     assert dividend.ref == "dividend:security-account:dividend-cash"
     fetcher._client.get_account_movements.assert_awaited_once()
-    fetcher._client.get_financial_events.assert_awaited_once_with("security-account")
+    fetcher._client.get_financial_events.assert_awaited_once()
+    assert fetcher._client.get_financial_events.await_args.args[0] == (
+        "security-account"
+    )
     fetcher._client.get_financial_event_details.assert_awaited_once_with(
         "security-account", "paid-event"
     )

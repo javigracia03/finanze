@@ -1216,10 +1216,8 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     ) -> list[StockTx]:
         if not flows:
             return []
-        try:
-            events = await self._client.get_financial_events(securities_account_id)
-        except Exception:
-            self._log.exception("Could not fetch MyInvestor dividend events")
+        events = await self._dividend_events(securities_account_id, flows)
+        if events is None:
             return []
         if not isinstance(events, list) or any(
             not isinstance(event, dict) for event in events
@@ -1280,6 +1278,37 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
             if not matched_events.get(cash_ref):
                 self._log_nearest_events(flows_by_ref[cash_ref], events)
         return dividends
+
+    async def _dividend_events(
+        self, securities_account_id: str, flows: list[dict]
+    ) -> Optional[list]:
+        # without dates MyInvestor only lists recent events, so older dividends
+        # are asked from the first cash credit on
+        first_day = min(
+            (day for flow in flows for day in self._dividend_dates(flow)), default=None
+        )
+        if first_day is not None:
+            try:
+                events = await self._client.get_financial_events(
+                    securities_account_id,
+                    first_day - timedelta(days=SETTLEMENT_MAX_DAYS),
+                )
+                self._log.info(
+                    "MyInvestor listed %s dividend events from %s",
+                    len(events) if isinstance(events, list) else "no",
+                    first_day,
+                )
+                return events
+            except Exception:
+                self._log.warning(
+                    "MyInvestor dividend events by date failed, asking without dates",
+                    exc_info=True,
+                )
+        try:
+            return await self._client.get_financial_events(securities_account_id)
+        except Exception:
+            self._log.exception("Could not fetch MyInvestor dividend events")
+            return None
 
     def _log_nearest_events(self, flow: dict, events: list[dict]) -> None:
         # Shows how the events MyInvestor returns differ from an unmatched cash
