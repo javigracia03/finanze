@@ -147,6 +147,8 @@ SIGNATURE_POLL_INTERVAL_SECONDS = 3
 INAPP_SIGNATURE_METHOD = "INAPP"
 SMS_SIGNATURE_METHOD = "OTP_SMS"
 DIVIDEND_LOG_NEAREST_EVENTS = 3
+# older credits with no event detail are kept with their net amount only
+NET_ONLY_DIVIDEND_MIN_AGE_DAYS = 30
 _DIVIDEND_TAX_SHARE_KEYS = (
     "taxSharesMarketExpenses",
     "taxSharesOriginWithholding",
@@ -1269,8 +1271,11 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 if dividend and event_uses[event_id] == 1:
                     dividends.append(dividend)
                     continue
-            if not any(dividend for _, dividend in candidates):
-                unreconciled.append(flows_by_ref[cash_ref])
+            flow = flows_by_ref[cash_ref]
+            if not any(dividend for _, dividend in candidates) and self._is_settled(
+                flow
+            ):
+                unreconciled.append(flow)
             self._log.warning(
                 "MyInvestor dividend flow %s could not be uniquely reconciled: "
                 "%d matching events, %d with a mapped dividend",
@@ -1329,20 +1334,28 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
             )
         return dividends
 
+    def _is_settled(self, flow: dict) -> bool:
+        # a recent credit may still get its event, which details gross and tax
+        dates = self._dividend_dates(flow)
+        return (
+            bool(dates)
+            and (date.today() - max(dates)).days > NET_ONLY_DIVIDEND_MIN_AGE_DAYS
+        )
+
     async def _held_isins_by_name(self, securities_account_id: str) -> dict[str, str]:
         try:
             details = await self._client.get_security_account_details(
                 securities_account_id
             )
+            broker = (details.get("securitiesAccountInvestments") or {}).get("BROKER")
+            return {
+                self._dividend_name(stock.get("investmentName")): stock["isin"]
+                for stock in (broker or {}).get("investmentList") or []
+                if stock.get("isin") and stock.get("investmentName")
+            }
         except Exception:
             self._log.exception("Could not read MyInvestor holdings for dividends")
             return {}
-        broker = (details.get("securitiesAccountInvestments") or {}).get("BROKER")
-        return {
-            self._dividend_name(stock.get("investmentName")): stock["isin"]
-            for stock in (broker or {}).get("investmentList") or []
-            if stock.get("isin") and stock.get("investmentName")
-        }
 
     async def _dividend_events(
         self, securities_account_id: str, flows: list[dict]

@@ -566,11 +566,16 @@ async def test_dividend_events_fall_back_to_the_recent_list_without_dates():
 
 @pytest.mark.asyncio
 async def test_dividends_no_longer_listed_keep_the_net_credited():
+    paid = date.today() - timedelta(days=60)
     held = _dividend_flow(
-        reference="old-b2gold", concept="B2GOLD CORPORATION @ 1233", amount="14.42"
+        paid,
+        reference="old-b2gold",
+        concept="B2GOLD CORPORATION @ 1233",
+        amount="14.42",
     )
-    sold = _dividend_flow(reference="old-sold", concept="SOLD LONG AGO @ 10")
-    fetcher = _dividend_fetcher(flows=[held, sold], events=[])
+    sold = _dividend_flow(paid, reference="old-sold", concept="SOLD LONG AGO @ 10")
+    recent = _dividend_flow(reference="recent", concept="B2GOLD CORPORATION @ 1233")
+    fetcher = _dividend_fetcher(flows=[held, sold, recent], events=[])
     fetcher._client.get_security_account_details = AsyncMock(
         return_value={
             "securitiesAccountInvestments": {
@@ -583,8 +588,9 @@ async def test_dividends_no_longer_listed_keep_the_net_credited():
         }
     )
 
-    result = await _classify_dividends(fetcher)
+    result = await _classify_dividends(fetcher, min_date=paid - timedelta(days=1))
 
+    # the recent credit waits for its event instead
     [dividend] = result["dividends"]
     assert dividend.isin == "CA11777Q2099"
     assert dividend.name == "B2GOLD CORPORATION"
