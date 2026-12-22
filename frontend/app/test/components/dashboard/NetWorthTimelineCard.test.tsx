@@ -106,7 +106,7 @@ function gainsTimeline(): GainsTimeline {
     quality: "COMPLETE",
     basis_status: "COMPLETE",
     xirr: null,
-    annualized_xirr: null,
+    cumulative_xirr: null,
     opening_value: null,
     warnings: [],
     not_applicable_reasons: [],

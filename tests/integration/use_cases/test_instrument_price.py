@@ -33,7 +33,7 @@ from tests.unit.application.use_cases.instrument_history_fakes import (
 D = Dezimal
 TODAY = date(2025, 6, 2)
 ISIN = "US0378331005"
-KEY = InstrumentHistoryLoader.price_key(ProductType.STOCK_ETF, ISIN)
+KEY = InstrumentHistoryLoader.price_key(ProductType.STOCK_ETF, ISIN, "EUR")
 
 
 def _closes():

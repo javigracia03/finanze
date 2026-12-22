@@ -5,12 +5,15 @@ import logging
 import math
 import time
 from bisect import bisect_left, bisect_right
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from typing import Optional
 from uuid import UUID
 
+from application.ports.crypto_price_history_provider import (
+    CryptoPriceHistoryProvider,
+)
 from application.ports.entity_port import EntityPort
 from application.ports.exchange_rate_storage import ExchangeRateStorage
 from application.ports.gains_timeline_port import GainsTimelinePort
@@ -21,6 +24,7 @@ from application.ports.instrument_history_provider import InstrumentHistoryProvi
 from application.ports.metal_price_history_provider import MetalPriceHistoryProvider
 from application.ports.instrument_price_history_port import InstrumentPriceHistoryPort
 from application.use_cases.instrument_history_common import (
+    TAIL_SETTLE_DAYS,
     InstrumentHistoryLoader,
     days_between,
 )
@@ -31,7 +35,13 @@ from domain.commodity import (
     WeightUnit,
     to_troy_ounces,
 )
+from domain.crypto_price_history import (
+    CRYPTO_HISTORY_CURRENCY,
+    CryptoDailyClose,
+    cached_source,
+)
 from domain.dezimal import Dezimal
+from domain.exception.exceptions import InstrumentProviderUnavailable
 from domain.exchange_rate import (
     FX_HISTORY_BASE,
     METAL_PRICE_CURRENCIES,
@@ -63,6 +73,7 @@ from domain.gains_timeline import (
 )
 from domain.global_position import EquityType, ProductType
 from domain.instrument import InstrumentDataRequest, InstrumentType
+from domain.instrument_history import InstrumentPricePoint
 from domain.trade_matching import (
     QUANTITY_MATCH_TOLERANCE,
     SHARE_SLACK,
@@ -136,9 +147,18 @@ _CUSTODY_TRANSFER_TYPES = {
     TxType.TRANSFER_IN,
     TxType.TRANSFER_OUT,
 }
+# replayed holdings that can be marked to a market price instead of their cost
+_PRICED_REPLAY_TYPES = frozenset(
+    {ProductType.STOCK_ETF, ProductType.FUND, ProductType.CRYPTO}
+)
+# share of a custody move that may be lost on the way, mostly network fees,
+# which on small coin withdrawals reach a few percent
+_CUSTODY_MAX_QUANTITY_LOSS = Dezimal("0.05")
 _AssetIdentity = tuple[str, ProductType, str, str, str, str, str]
 _InstrumentKey = tuple[ProductType, str]
-_PriceHistory = dict[_InstrumentKey, dict[date, Dezimal]]
+# the same instrument held in two currencies is priced from two listings
+_PriceKey = tuple[ProductType, str, str]
+_PriceHistory = dict[_PriceKey, dict[date, Dezimal]]
 _HistoricRates = dict[CommodityType, Optional[HistoricMetalRates]]
 # after the metal in a metal group's asset key, which no name can hold
 _METAL_GROUP_SEPARATOR = "\u001f"
@@ -484,8 +504,10 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         instrument_history_provider: Optional[InstrumentHistoryProvider] = None,
         instrument_price_history: Optional[InstrumentPriceHistoryPort] = None,
         historic_exchange_rate_provider: Optional[HistoricExchangeRateProvider] = None,
+        crypto_price_history: Optional[CryptoPriceHistoryProvider] = None,
     ):
         self._port = gains_timeline_port
+        self._crypto_price_history = crypto_price_history
         self._historic_fx_provider = historic_exchange_rate_provider
         self._exchange_rate_storage = exchange_rate_storage
         self._entity_port = entity_port
@@ -575,6 +597,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 self._restate_flows(flows, valued_in, converter)
                 self._inherit_transfer_portfolios(flows)
                 self._apply_asset_continuations(flows)
+                self._apply_reported_continuations(flows, snapshots)
                 history_by_key = await self._load_replay_history(
                     query,
                     snapshots,
@@ -582,6 +605,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     yesterday,
                     query.from_date,
                     split_ratios,
+                )
+                history_by_key.update(
+                    await self._load_crypto_history(
+                        query, snapshots, flows, yesterday, converter
+                    )
                 )
                 unvalued_in_ids, unvalued_out_ids = self._value_unmatched_transfers(
                     flows, history_by_key
@@ -750,6 +778,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         ):
             # metals are priced in euros and dollars only
             currencies.add(FX_HISTORY_BASE)
+        if self._crypto_price_history is not None and any(
+            flow.product_type == ProductType.CRYPTO for flow in flows
+        ):
+            # past coin prices are known in dollars only
+            currencies.add(CRYPTO_HISTORY_CURRENCY)
         fx_currencies = (
             frozenset(currencies | {base}) if currencies - {base} else frozenset()
         )
@@ -1582,7 +1615,12 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     # the book amount is already the exact figure
                     and (position.quantity is None or position.quantity > 0)
                     and not self._has_replay_price(
-                        identity[1], identity[2], position, day, history_by_key
+                        identity[1],
+                        identity[2],
+                        identity[3],
+                        position,
+                        day,
+                        history_by_key,
                     )
                 ):
                     day_estimated = True
@@ -2195,7 +2233,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             if quality == GainsQuality.COMPLETE:
                 quality = GainsQuality.ESTIMATED
         xirr: Optional[Dezimal] = None
-        annualized_xirr: Optional[Dezimal] = None
+        cumulative_xirr: Optional[Dezimal] = None
         not_applicable_reasons: list[GainsNotApplicableReason] = []
         if len(points) >= 2:
             if GainsFlowProvenance.UNKNOWN in provenance:
@@ -2204,20 +2242,20 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 )
             else:
                 xirr = self._xirr(points, daily_net_flows)
-                annualized_xirr = self._annualized_xirr(xirr, points)
+                cumulative_xirr = self._cumulative_xirr(xirr, points)
         return GainsTimeline(
             currency=query.base_currency,
             points=points,
             quality=quality,
             xirr=xirr,
-            annualized_xirr=annualized_xirr,
+            cumulative_xirr=cumulative_xirr,
             opening_value=opening_total if bounded else None,
             warnings=warnings,
             not_applicable_reasons=not_applicable_reasons,
         )
 
     @staticmethod
-    def _annualized_xirr(
+    def _cumulative_xirr(
         xirr: Optional[Dezimal], points: list[GainsTimelinePoint]
     ) -> Optional[Dezimal]:
         if xirr is None:
@@ -3830,9 +3868,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             if (
                 quantity is not None
                 and quantity > 0
-                and flow.product_type in {ProductType.STOCK_ETF, ProductType.FUND}
+                and flow.product_type in _PRICED_REPLAY_TYPES
             ):
-                prices = history_by_key.get((flow.product_type, flow.asset_key))
+                prices = history_by_key.get(
+                    (flow.product_type, flow.asset_key, flow.currency)
+                )
                 price = self._price_at(prices, flow.moment.date()) if prices else None
             if price is None:
                 if flow.transaction_type == TxType.TRANSFER_OUT:
@@ -3971,6 +4011,139 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     source.in_flight.append((incoming.moment.date(), removed, proceeds))
         return removed
 
+    async def _load_crypto_history(
+        self,
+        query: GainsTimelineQuery,
+        snapshots: list[AssetSnapshot],
+        flows: list[GainsFlow],
+        yesterday: date,
+        rates: CurrencyConverter,
+    ) -> _PriceHistory:
+        """Daily prices of the replayed coins in the currency each is held in."""
+        if self._crypto_price_history is None:
+            return {}
+        windows = self._crypto_replay_windows(query, snapshots, flows, yesterday)
+        if not windows:
+            return {}
+        external_ids = await self._port.get_crypto_external_ids()
+        history: _PriceHistory = {}
+        for (asset_key, currency), (window_start, window_end) in windows.items():
+            ids = {
+                provider: value
+                for provider, value in external_ids.get(asset_key, {}).items()
+                if value
+            }
+            if not ids:
+                continue
+            closes = await self._crypto_closes(ids, window_start, window_end, yesterday)
+            prices: dict[date, Dezimal] = {}
+            for day, close in closes.items():
+                price = self._convert(
+                    close, CRYPTO_HISTORY_CURRENCY, currency, rates, day
+                )
+                if price is not None:
+                    prices[day] = price
+            if prices:
+                history[(ProductType.CRYPTO, asset_key, currency)] = prices
+        return history
+
+    def _crypto_replay_windows(
+        self,
+        query: GainsTimelineQuery,
+        snapshots: list[AssetSnapshot],
+        flows: list[GainsFlow],
+        yesterday: date,
+    ) -> dict[tuple[str, str], tuple[date, date]]:
+        upper = min(query.to_date or yesterday, yesterday)
+        replay_windows, _ = self._replay_windows(
+            flows, snapshots, query, yesterday, query.from_date
+        )
+        windows: dict[tuple[str, str], tuple[date, date]] = {}
+        for identity, (first_day, last_day, tail_end) in replay_windows.items():
+            if identity[1] != ProductType.CRYPTO:
+                continue
+            key = (identity[2], identity[3])
+            end = max(last_day, min(tail_end, upper))
+            current = windows.get(key)
+            windows[key] = (
+                (min(current[0], first_day), max(current[1], end))
+                if current
+                else (first_day, end)
+            )
+        return windows
+
+    async def _crypto_closes(
+        self,
+        external_ids: dict[str, str],
+        window_start: date,
+        window_end: date,
+        yesterday: date,
+    ) -> dict[date, Dezimal]:
+        """The dollar closes of the window, from the cache and, for the days it
+        lacks, from the providers in a single request."""
+        # the same key the price suggested for a purchase is kept under
+        provider, external_id = sorted(external_ids.items())[0]
+        key = f"{ProductType.CRYPTO.value}:{provider}:{external_id}"
+        storage = self._instrument_price_history
+        closes: dict[date, Dezimal] = {}
+        known_empty: set[date] = set()
+        if storage is not None:
+            stored = await storage.get_history(key, window_start, window_end)
+            closes = {point.date: point.price for point in stored}
+            known_empty = await storage.get_empty_gap_days(
+                key, window_start, window_end
+            )
+        missing = [
+            day
+            for day in days_between(window_start, window_end)
+            if day not in closes and day not in known_empty
+        ]
+        if not missing:
+            return closes
+        try:
+            fetched = await self._crypto_price_history.get_closes(
+                external_ids, missing[0], missing[-1]
+            )
+        except InstrumentProviderUnavailable:
+            # it says nothing about the coin, so it is asked again next time
+            return closes
+        for close in fetched:
+            closes.setdefault(close.day, close.price)
+        if storage is not None:
+            await self._store_crypto_closes(key, fetched, missing, yesterday)
+        return closes
+
+    async def _store_crypto_closes(
+        self,
+        key: str,
+        fetched: list[CryptoDailyClose],
+        missing: list[date],
+        yesterday: date,
+    ) -> None:
+        storage = self._instrument_price_history
+        by_source: dict[str, list[InstrumentPricePoint]] = defaultdict(list)
+        for close in fetched:
+            by_source[cached_source(close)].append(
+                InstrumentPricePoint(
+                    date=close.day,
+                    price=close.price,
+                    currency=CRYPTO_HISTORY_CURRENCY,
+                )
+            )
+        for source, points in by_source.items():
+            await storage.upsert(key, points, source=source)
+        # recent closes may still be on their way, the older gaps will not fill
+        settled_before = yesterday - timedelta(days=TAIL_SETTLE_DAYS)
+        fetched_days = {close.day for close in fetched}
+        await storage.mark_empty_gap_days(
+            key,
+            [
+                day
+                for day in missing
+                if day not in fetched_days and day <= settled_before
+            ],
+        )
+
     async def _load_replay_history(
         self,
         query: GainsTimelineQuery,
@@ -4027,6 +4200,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         ):
             return {}
         upper = min(query.to_date or yesterday, yesterday)
+        broker_tickers = self._broker_tickers(flows, snapshots)
         potential_replay, _ = self._replay_windows(
             flows, snapshots, query, yesterday, collect_days=False
         )
@@ -4077,6 +4251,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                     instrument_type,
                     name=flow.name if flow is not None else None,
                     currency=identity[3],
+                    ticker=broker_tickers.get((identity[2], identity[3])),
                 ),
             )
             existing = snapshot_windows.get(identity[2])
@@ -4134,7 +4309,10 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 snapshot_requests.setdefault(
                     asset_key,
                     InstrumentHistoryLoader.request_for(
-                        asset_key, instrument_type, currency=valuation.currency
+                        asset_key,
+                        instrument_type,
+                        currency=valuation.currency,
+                        ticker=broker_tickers.get((asset_key, valuation.currency)),
                     ),
                 )
                 existing = snapshot_windows.get(asset_key)
@@ -4160,11 +4338,10 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         if not replay_windows:
             return {}
 
-        requests: dict[_InstrumentKey, InstrumentDataRequest] = {}
-        windows_by_key: dict[_InstrumentKey, tuple[date, date]] = {}
+        requests: dict[_PriceKey, InstrumentDataRequest] = {}
+        windows_by_key: dict[_PriceKey, tuple[date, date]] = {}
         split_windows_by_key: dict[_InstrumentKey, tuple[date, date]] = {}
         names_by_key: dict[_InstrumentKey, str] = {}
-        currencies_by_key: dict[_InstrumentKey, str] = {}
         etf_keys: set[_InstrumentKey] = set()
         flows_by_identity: dict[
             tuple[str, ProductType, str, str, str], list[GainsFlow]
@@ -4177,16 +4354,15 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             instrument_key = (flow.product_type, flow.asset_key)
             if flow.name and instrument_key not in names_by_key:
                 names_by_key[instrument_key] = flow.name
-            if flow.currency and instrument_key not in currencies_by_key:
-                currencies_by_key[instrument_key] = flow.currency
             if flow.equity_type == EquityType.ETF:
                 etf_keys.add(instrument_key)
             flows_by_identity[self._identity_key(self._flow_identity(flow))].append(
                 flow
             )
         for identity, (first_day, last_day, tail_end) in replay_windows.items():
-            product_type, asset_key = identity[1], identity[2]
+            product_type, asset_key, currency = identity[1], identity[2], identity[3]
             instrument_key = (product_type, asset_key)
+            price_key = (product_type, asset_key, currency)
             if product_type == ProductType.FUND:
                 instrument_type = InstrumentType.MUTUAL_FUND
             elif product_type == ProductType.STOCK_ETF:
@@ -4197,12 +4373,13 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 )
             else:
                 continue
-            if instrument_key not in requests:
-                requests[instrument_key] = InstrumentHistoryLoader.request_for(
+            if price_key not in requests:
+                requests[price_key] = InstrumentHistoryLoader.request_for(
                     asset_key,
                     instrument_type,
                     names_by_key.get(instrument_key),
-                    currencies_by_key.get(instrument_key),
+                    currency,
+                    broker_tickers.get((asset_key, currency)),
                 )
             # a position still held after its last flow has to stay priced for
             # the rest of the replay instead of freezing at that day
@@ -4213,11 +4390,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 )
                 else max(last_day, min(tail_end, upper))
             )
-            current = windows_by_key.get(instrument_key)
+            current = windows_by_key.get(price_key)
             if current is None:
-                windows_by_key[instrument_key] = (first_day, priced_until)
+                windows_by_key[price_key] = (first_day, priced_until)
             else:
-                windows_by_key[instrument_key] = (
+                windows_by_key[price_key] = (
                     min(current[0], first_day),
                     max(current[1], priced_until),
                 )
@@ -4230,25 +4407,24 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         if not requests:
             return {}
 
-        history_points: dict[_InstrumentKey, list] = {}
-        for instrument_key, request in requests.items():
-            product_type, asset_key = instrument_key
-            window_start, window_end = windows_by_key[instrument_key]
+        history_points: dict[_PriceKey, list] = {}
+        for price_key, request in requests.items():
+            product_type, asset_key, currency = price_key
+            window_start, window_end = windows_by_key[price_key]
             points = await self._history.history(
-                InstrumentHistoryLoader.price_key(product_type, asset_key),
+                InstrumentHistoryLoader.price_key(product_type, asset_key, currency),
                 request,
                 window_start,
                 window_end,
                 yesterday,
             )
             if points:
-                history_points[instrument_key] = points
+                history_points[price_key] = points
         if history_points:
-            remaining_requests = {
-                key[1]: request
-                for key, request in requests.items()
-                if key[0] == ProductType.STOCK_ETF and key[1] not in snapshot_requests
-            }
+            remaining_requests: dict[str, InstrumentDataRequest] = {}
+            for key, request in requests.items():
+                if key[0] == ProductType.STOCK_ETF and key[1] not in snapshot_requests:
+                    remaining_requests.setdefault(key[1], request)
             remaining_windows = {
                 key[1]: window
                 for key, window in split_windows_by_key.items()
@@ -4268,6 +4444,24 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             for key, points in history_points.items()
         }
         return prices
+
+    @staticmethod
+    def _broker_tickers(
+        flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> dict[tuple[str, str], str]:
+        # the reported ticker comes first: older trades may carry one the
+        # instrument no longer trades under
+        tickers: dict[tuple[str, str], str] = {}
+        for snapshot in snapshots:
+            for valuation in snapshot.valuations:
+                if valuation.product_type == ProductType.STOCK_ETF and valuation.ticker:
+                    tickers.setdefault(
+                        (valuation.asset_key, valuation.currency), valuation.ticker
+                    )
+        for flow in flows:
+            if flow.product_type == ProductType.STOCK_ETF and flow.ticker:
+                tickers.setdefault((flow.asset_key, flow.currency), flow.ticker)
+        return tickers
 
     def _net_quantity_is_zero(self, flows) -> bool:
         quantity = Dezimal(0)
@@ -4479,9 +4673,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             quantity is not None
             and quantity > 0
             and history_by_key
-            and snapshot.product_type in {ProductType.STOCK_ETF, ProductType.FUND}
+            and snapshot.product_type in _PRICED_REPLAY_TYPES
         ):
-            prices = history_by_key.get((snapshot.product_type, snapshot.asset_key))
+            prices = history_by_key.get(
+                (snapshot.product_type, snapshot.asset_key, snapshot.currency)
+            )
             if prices:
                 price = self._price_at(prices, day)
                 if price is not None:
@@ -4499,18 +4695,19 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         cls,
         product_type: ProductType,
         asset_key: str,
+        currency: str,
         position: _ReplayPosition,
         day: date,
         history_by_key: Optional[_PriceHistory],
     ) -> bool:
         if (
-            product_type not in {ProductType.STOCK_ETF, ProductType.FUND}
+            product_type not in _PRICED_REPLAY_TYPES
             or not history_by_key
             or position.quantity is None
             or position.quantity <= 0
         ):
             return False
-        prices = history_by_key.get((product_type, asset_key))
+        prices = history_by_key.get((product_type, asset_key, currency))
         return bool(prices) and cls._price_at(prices, day) is not None
 
     def _replay_valuation(
@@ -4535,11 +4732,11 @@ class GetGainsTimelineImpl(GetGainsTimeline):
         if (
             day is not None
             and history_by_key
-            and product_type in {ProductType.STOCK_ETF, ProductType.FUND}
+            and product_type in _PRICED_REPLAY_TYPES
             and position.quantity is not None
             and position.quantity > 0
         ):
-            prices = history_by_key.get((product_type, asset_key))
+            prices = history_by_key.get((product_type, asset_key, currency))
             if prices:
                 price = self._price_at(prices, day)
                 if price is not None:
@@ -5212,6 +5409,86 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 carried = old_flows
 
     @classmethod
+    def _apply_reported_continuations(
+        cls, flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> None:
+        """Carry the trades of a stock onto the ISIN its holding is reported
+        under after the issuer changed it, as Barrick Gold did when it became
+        Barrick Mining.
+
+        Neither the trades nor the new name tell it: the old ISIN is still held
+        by its trades but never reported, and the new one is reported with the
+        same quantity but never traded. Only a unique match is carried over.
+        """
+        orphans = cls._unreported_stock_holdings(flows, snapshots)
+        newcomers = cls._untraded_stock_holdings(flows, snapshots)
+        matches: dict[tuple[str, str, str], list[str]] = defaultdict(list)
+        for (holder, currency, old_key), quantity in orphans.items():
+            for new_key, reported in newcomers.get((holder, currency), {}).items():
+                if reported == quantity:
+                    matches[(holder, currency, old_key)].append(new_key)
+        claimed = Counter(
+            (holder, currency, keys[0])
+            for (holder, currency, _), keys in matches.items()
+            if len(keys) == 1
+        )
+        renames = {
+            (holder, currency, old_key): keys[0]
+            for (holder, currency, old_key), keys in matches.items()
+            if len(keys) == 1 and claimed[(holder, currency, keys[0])] == 1
+        }
+        for flow in flows:
+            new_key = renames.get((flow.holder, flow.currency, flow.asset_key))
+            if new_key is not None and flow.product_type == ProductType.STOCK_ETF:
+                flow.asset_key = new_key
+
+    @classmethod
+    def _unreported_stock_holdings(
+        cls, flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> dict[tuple[str, str, str], Dezimal]:
+        reported = {
+            (snapshot.holder, valuation.asset_key)
+            for snapshot in snapshots
+            for valuation in snapshot.valuations
+        }
+        traded: dict[tuple[str, str, str], list[GainsFlow]] = defaultdict(list)
+        for flow in flows:
+            if flow.product_type == ProductType.STOCK_ETF:
+                traded[(flow.holder, flow.currency, flow.asset_key)].append(flow)
+        held: dict[tuple[str, str, str], Dezimal] = {}
+        for (holder, currency, asset_key), asset_flows in traded.items():
+            if (holder, asset_key) in reported:
+                continue
+            inflow, outflow = cls._position_quantity_totals(asset_flows)
+            if inflow is not None and inflow - outflow > 0:
+                held[(holder, currency, asset_key)] = inflow - outflow
+        return held
+
+    @staticmethod
+    def _untraded_stock_holdings(
+        flows: list[GainsFlow], snapshots: list[AssetSnapshot]
+    ) -> dict[tuple[str, str], dict[str, Dezimal]]:
+        traded = {(flow.holder, flow.asset_key) for flow in flows}
+        latest: dict[str, AssetSnapshot] = {}
+        for snapshot in snapshots:
+            current = latest.get(snapshot.holder)
+            if current is None or snapshot.moment > current.moment:
+                latest[snapshot.holder] = snapshot
+        held: dict[tuple[str, str], dict[str, Dezimal]] = defaultdict(dict)
+        for holder, snapshot in latest.items():
+            for valuation in snapshot.valuations:
+                if (
+                    valuation.product_type == ProductType.STOCK_ETF
+                    and (holder, valuation.asset_key) not in traded
+                    and valuation.quantity is not None
+                    and valuation.quantity > 0
+                ):
+                    held[(holder, valuation.currency)][valuation.asset_key] = (
+                        valuation.quantity
+                    )
+        return held
+
+    @classmethod
     def _orphan_income_flow_ids(
         cls,
         flows: list[GainsFlow],
@@ -5265,31 +5542,70 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 else 7
             )
             best: Optional[GainsFlow] = None
-            best_gap: Optional[int] = None
+            best_rank: Optional[tuple[Dezimal, int]] = None
             for outgoing in outgoing_flows:
                 if id(outgoing) in used:
                     continue
                 if (
-                    outgoing.holder != incoming.holder
-                    or outgoing.product_type != incoming.product_type
+                    outgoing.product_type != incoming.product_type
                     or outgoing.currency != incoming.currency
                     or outgoing.wallet_id != incoming.wallet_id
-                    or outgoing.asset_key == incoming.asset_key
                 ):
                     continue
                 gap = abs((incoming.moment.date() - outgoing.moment.date()).days)
                 if gap > max_days:
                     continue
-                delta = abs(outgoing.amount - incoming.amount)
-                reference = max(abs(outgoing.amount), abs(incoming.amount), Dezimal(1))
-                if delta / reference > Dezimal("0.02"):
+                if cls._is_custody_move(outgoing, incoming):
+                    rank = (cls._custody_quantity_loss(outgoing, incoming), gap)
+                elif (
+                    outgoing.holder == incoming.holder
+                    and outgoing.asset_key != incoming.asset_key
+                    and cls._amounts_match(outgoing, incoming)
+                ):
+                    rank = (Dezimal(0), gap)
+                else:
                     continue
-                if best_gap is None or gap < best_gap:
-                    best, best_gap = outgoing, gap
+                if best_rank is None or rank < best_rank:
+                    best, best_rank = outgoing, rank
             if best is not None:
                 used.add(id(best))
                 pairs[id(incoming)] = best
         return pairs
+
+    @staticmethod
+    def _amounts_match(outgoing: GainsFlow, incoming: GainsFlow) -> bool:
+        delta = abs(outgoing.amount - incoming.amount)
+        reference = max(abs(outgoing.amount), abs(incoming.amount), Dezimal(1))
+        return delta / reference <= Dezimal("0.02")
+
+    @classmethod
+    def _is_custody_move(cls, outgoing: GainsFlow, incoming: GainsFlow) -> bool:
+        """The same holding leaving one custodian and reaching another, such as
+        coins withdrawn from an exchange to another. Only the quantity tells
+        them apart: the receiving side often reports no amount."""
+        if (
+            outgoing.transaction_type != TxType.TRANSFER_OUT
+            or incoming.transaction_type != TxType.TRANSFER_IN
+            or outgoing.holder == incoming.holder
+            or outgoing.asset_key != incoming.asset_key
+        ):
+            return False
+        loss = cls._custody_quantity_loss(outgoing, incoming)
+        return loss is not None and loss <= _CUSTODY_MAX_QUANTITY_LOSS
+
+    @staticmethod
+    def _custody_quantity_loss(
+        outgoing: GainsFlow, incoming: GainsFlow
+    ) -> Optional[Dezimal]:
+        # the network fee is taken from what is sent, so less arrives
+        if (
+            outgoing.quantity is None
+            or incoming.quantity is None
+            or outgoing.quantity <= 0
+            or incoming.quantity > outgoing.quantity
+        ):
+            return None
+        return (outgoing.quantity - incoming.quantity) / outgoing.quantity
 
     @staticmethod
     def _internal_transfer_flow_ids(transfer_pairs: dict[int, GainsFlow]) -> set[int]:
@@ -5968,7 +6284,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
                 quality=timeline.quality,
                 basis_status=timeline.basis_status,
                 xirr=timeline.xirr,
-                annualized_xirr=timeline.annualized_xirr,
+                cumulative_xirr=timeline.cumulative_xirr,
                 opening_value=timeline.opening_value,
                 warnings=timeline.warnings,
                 not_applicable_reasons=timeline.not_applicable_reasons,
@@ -6002,7 +6318,7 @@ class GetGainsTimelineImpl(GetGainsTimeline):
             quality=timeline.quality,
             basis_status=timeline.basis_status,
             xirr=timeline.xirr,
-            annualized_xirr=timeline.annualized_xirr,
+            cumulative_xirr=timeline.cumulative_xirr,
             opening_value=timeline.opening_value,
             warnings=timeline.warnings,
             not_applicable_reasons=timeline.not_applicable_reasons,

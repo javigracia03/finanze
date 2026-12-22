@@ -486,6 +486,27 @@ async def _classify_dividends(fetcher, registered=None, options=None, min_date=N
     )
 
 
+@pytest.mark.parametrize(
+    "concept",
+    ["JPM GB EQ PR IN ACT UT E-U D @", "JPM GB EQ PR IN ACT UT E-U D @ 1233"],
+)
+def test_dividend_concept_names_the_security_without_the_shares_held(concept):
+    assert MyInvestorFetcherV2._dividend_name(concept) == (
+        MyInvestorFetcherV2._dividend_name("JPM GB EQ PR IN ACT UT E-U D")
+    )
+
+
+@pytest.mark.asyncio
+async def test_dividend_reconciles_when_the_concept_shows_the_shares_held():
+    fetcher = _dividend_fetcher(
+        flows=[_dividend_flow(concept="JPM GB EQ PR IN ACT UT E-U D @ 1")]
+    )
+
+    result = await _classify_dividends(fetcher)
+
+    assert len(result["dividends"]) == 1
+
+
 @pytest.mark.asyncio
 async def test_dividends_require_paid_cash_and_reconcile_per_share_tax():
     fetcher = _dividend_fetcher(
@@ -558,6 +579,20 @@ async def test_registered_cash_still_produces_dividend_without_duplicate_movemen
         ({"operationRef": "asset @ 0 0000"}, {}),
         ({}, {"marketExpensesPercent": "1"}),
         ({}, {"eventCurrency": "USD"}),
+        ({}, {"originEmissionCurrency": "USD"}),
+        ({}, {"eventCurrency": None, "originEmissionCurrency": None}),
+        (
+            {"currency": "USD"},
+            {"eventCurrency": "USD", "originEmissionCurrency": "USD"},
+        ),
+        (
+            {},
+            {
+                "eventCurrency": "USD",
+                "originEmissionCurrency": "USD",
+                "taxSharesOriginWithholding": "0.0808",
+            },
+        ),
         ({}, {"originEmissionIsin": "wrong-isin"}),
         ({}, {"taxSharesMarketExpenses": "NaN"}),
         ({}, {"taxSharesDestinationWithholding": "-0.01"}),
@@ -583,6 +618,49 @@ async def test_unreconciled_dividend_remains_generic_and_retryable(
         ].threshold
         == paid_date
     )
+
+
+@pytest.mark.asyncio
+async def test_foreign_currency_dividend_is_converted_to_eur_cash_credit():
+    fetcher = _dividend_fetcher(
+        flows=[
+            _dividend_flow(
+                amount="11.37",
+                concept="ACME GOLD CORP @",
+                operationRef="0000 ACME GOLD CORP @ 1000        000000001",
+            )
+        ],
+        events=[
+            _dividend_event(
+                isin="CA0000000001",
+                ticker="ACME US",
+                marketId="XNYS",
+                toolDescription="ACME GOLD CORP",
+            )
+        ],
+        details=_dividend_details(
+            originEmissionIsin="CA0000000001",
+            originEmissionCurrency="USD",
+            eventCurrency="USD",
+            ticker="ACME US",
+            toolDescription="ACME GOLD CORP",
+            taxSharesMarketExpenses="0.02",
+            taxSharesOriginWithholding="0.003",
+            taxSharesDestinationWithholding="0.0038",
+        ),
+    )
+
+    result = await _classify_dividends(fetcher)
+
+    dividend = result["dividends"][0]
+    assert dividend.currency == "EUR"
+    assert dividend.net_amount == Dezimal("11.37")
+    assert dividend.amount == Dezimal("17.23")
+    assert dividend.retentions == Dezimal("5.86")
+    assert dividend.amount == dividend.net_amount + dividend.retentions
+    assert dividend.shares == Dezimal(1000)
+    assert dividend.isin == "CA0000000001"
+    assert result["movements"][0].linked_tx == dividend.ref
 
 
 @pytest.mark.asyncio
@@ -1092,6 +1170,66 @@ async def test_old_txs_signature_unlocks_older_movements(monkeypatch):
     assert calls[2].kwargs == {"version": 3}
     assert calls[3].kwargs == {"version": 3, "signature_id": "old-request"}
     assert await fetcher.request_old_txs_code() is None
+
+
+async def _requested_old_txs_sms_fetcher():
+    fetcher = MyInvestorFetcherV2()
+    fetcher._client = MagicMock()
+    fetcher._client.get_account_movements = AsyncMock(
+        return_value={
+            **_signature_pending("old-request"),
+            "pendingSignatureMethods": [["OTP_SMS"]],
+        }
+    )
+    fetcher._client.start_sms_signature = AsyncMock(return_value="sms-signature")
+    fetcher._client.validate_sms_signature = AsyncMock(return_value="COMPLETE")
+    fetcher._old_txs_cursors = [
+        myinvestor_module._OldTxsCursor(
+            account=SIGNED_ACCOUNT,
+            related_security_account_id=None,
+            from_date=date.today() - timedelta(days=300),
+            to_date=date.today() - timedelta(days=61),
+        )
+    ]
+    requested = await fetcher.request_old_txs_code()
+    return fetcher, requested
+
+
+@pytest.mark.asyncio
+async def test_old_txs_signed_by_sms_code_when_the_app_is_not_offered():
+    fetcher, requested = await _requested_old_txs_sms_fetcher()
+
+    assert requested.code == LoginResultCode.CODE_REQUESTED
+    assert requested.confirmation_type is None
+    assert requested.process_id == "old-request"
+    assert requested.details == {"pinLength": 6, "pinChannel": "SMS"}
+    fetcher._client.start_sms_signature.assert_awaited_once_with("old-request")
+
+    confirmed = await fetcher.confirm_old_txs_code(
+        TwoFactor(process_id="old-request", code="123456")
+    )
+
+    assert confirmed.code == LoginResultCode.CREATED
+    fetcher._client.validate_sms_signature.assert_awaited_once_with(
+        "old-request", "sms-signature", "123456"
+    )
+    assert fetcher._signed_request_id == "old-request"
+
+
+@pytest.mark.asyncio
+async def test_a_wrong_sms_code_can_be_entered_again():
+    fetcher, _ = await _requested_old_txs_sms_fetcher()
+    fetcher._client.validate_sms_signature = AsyncMock(side_effect=[None, "COMPLETE"])
+
+    wrong = await fetcher.confirm_old_txs_code(
+        TwoFactor(process_id="old-request", code="000000")
+    )
+    right = await fetcher.confirm_old_txs_code(
+        TwoFactor(process_id="old-request", code="123456")
+    )
+
+    assert wrong.code == LoginResultCode.INVALID_CODE
+    assert right.code == LoginResultCode.CREATED
 
 
 @pytest.mark.asyncio

@@ -15,8 +15,10 @@ from application.ports.instrument_price_history_port import InstrumentPriceHisto
 from application.use_cases.instrument_history_common import InstrumentHistoryLoader
 from dateutil.tz import tzlocal
 from domain.crypto_price_history import (
+    APPROXIMATE_CLOSE,
     CRYPTO_HISTORY_CURRENCY,
     CryptoDailyClose,
+    cached_source,
     is_settled,
 )
 from domain.dezimal import Dezimal
@@ -42,8 +44,6 @@ _LABELLED_SOURCES = {"yfinance", "justetf"}
 _CONFIRMED_SOURCES = {"finect"}
 # providers known to report closes in today's units after a split
 _SPLIT_ADJUSTED_SOURCES = {"yfinance"}
-# after the source of a cached price that is not a close
-_APPROXIMATE = "approximate"
 
 
 def _today() -> date:
@@ -118,7 +118,9 @@ class GetInstrumentPriceImpl(GetInstrumentPrice):
         yesterday = today - timedelta(days=1)
         earliest = request.day - timedelta(days=PRICE_MAX_STALENESS_DAYS)
         points = await self._history.history(
-            InstrumentHistoryLoader.price_key(request.product_type, asset_key),
+            InstrumentHistoryLoader.price_key(
+                request.product_type, asset_key, currency
+            ),
             data_request,
             earliest,
             yesterday,
@@ -203,7 +205,7 @@ class GetInstrumentPriceImpl(GetInstrumentPrice):
                     day=day,
                     price=point.price,
                     source=source,
-                    approximate=precision == _APPROXIMATE,
+                    approximate=precision == APPROXIMATE_CLOSE,
                 )
         try:
             close = await self._crypto.get_close(ids, day)
@@ -218,9 +220,7 @@ class GetInstrumentPriceImpl(GetInstrumentPrice):
                         date=day, price=close.price, currency=CRYPTO_HISTORY_CURRENCY
                     )
                 ],
-                source=f"{close.source}:{_APPROXIMATE}"
-                if close.approximate
-                else close.source,
+                source=cached_source(close),
             )
         return close
 

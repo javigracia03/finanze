@@ -57,6 +57,7 @@ from domain.global_position import (
 )
 from domain.instrument_issuer import resolve_issuer
 from domain.native_entities import MY_INVESTOR
+from domain.native_entity import PinChannel
 from domain.settlement import SETTLEMENT_MAX_DAYS
 from domain.transactions import (
     ACCOUNT_MOVEMENTS_MAX_LOOKBACK_DAYS,
@@ -144,6 +145,8 @@ OLD_TXS_SIGNATURE_TTL_SECONDS = 600
 SIGNATURE_APPROVAL_TIMEOUT_SECONDS = 120
 SIGNATURE_POLL_INTERVAL_SECONDS = 3
 INAPP_SIGNATURE_METHOD = "INAPP"
+SMS_SIGNATURE_METHOD = "OTP_SMS"
+OLD_TXS_SMS_CODE_LENGTH = 6
 PENDING_SIGNATURE_STATUS = "PENDING"
 COMPLETE_SIGNATURE_STATUS = "COMPLETE"
 
@@ -161,6 +164,8 @@ class _OldTxsCursor:
 class _PendingSignature:
     signature_request_id: str
     requested_at: float
+    # only for a code sent by SMS, approvals in the app are polled instead
+    sms_signature_id: Optional[str] = None
 
 
 def _signature_methods(data: dict) -> list[str]:
@@ -426,6 +431,12 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
         )
         signature_request_id = data.get("signatureRequestId")
         methods = _signature_methods(data)
+        if (
+            signature_request_id
+            and INAPP_SIGNATURE_METHOD not in methods
+            and SMS_SIGNATURE_METHOD in methods
+        ):
+            return await self._request_old_txs_sms(signature_request_id)
         if not signature_request_id or INAPP_SIGNATURE_METHOD not in methods:
             self._log.warning(
                 f"Unsupported MyInvestor older movements signature: {methods}"
@@ -460,6 +471,9 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 message="MyInvestor older movements signature expired or not requested",
             )
 
+        if pending.sms_signature_id:
+            return await self._confirm_old_txs_sms(pending, two_factor)
+
         status = await self._wait_for_signature(pending.signature_request_id)
         if status is None:
             return EntityLoginResult(
@@ -472,6 +486,41 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 message=f"MyInvestor older movements signature not completed: {status}",
             )
 
+        self._signed_request_id = pending.signature_request_id
+        return EntityLoginResult(LoginResultCode.CREATED)
+
+    async def _request_old_txs_sms(
+        self, signature_request_id: str
+    ) -> EntityLoginResult:
+        signature_id = await self._client.start_sms_signature(signature_request_id)
+        self._pending_signature = _PendingSignature(
+            signature_request_id=signature_request_id,
+            requested_at=time.monotonic(),
+            sms_signature_id=signature_id,
+        )
+        return EntityLoginResult(
+            LoginResultCode.CODE_REQUESTED,
+            process_id=signature_request_id,
+            details={
+                "pinLength": OLD_TXS_SMS_CODE_LENGTH,
+                "pinChannel": PinChannel.SMS.value,
+            },
+        )
+
+    async def _confirm_old_txs_sms(
+        self, pending: _PendingSignature, two_factor: TwoFactor
+    ) -> EntityLoginResult:
+        code = (two_factor.code or "").strip()
+        if len(code) != OLD_TXS_SMS_CODE_LENGTH:
+            # a mistyped code can be entered again while the signature lasts
+            self._pending_signature = pending
+            return EntityLoginResult(LoginResultCode.INVALID_CODE)
+        status = await self._client.validate_sms_signature(
+            pending.signature_request_id, pending.sms_signature_id, code
+        )
+        if status != COMPLETE_SIGNATURE_STATUS:
+            self._pending_signature = pending
+            return EntityLoginResult(LoginResultCode.INVALID_CODE)
         self._signed_request_id = pending.signature_request_id
         return EntityLoginResult(LoginResultCode.CREATED)
 
@@ -972,7 +1021,9 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     def _dividend_name(value: str) -> str:
         if not isinstance(value, str):
             return ""
-        return " ".join(value.strip().removesuffix("@").split()).upper()
+        # the cash concept ends in "@" or "@ <shares held>" after the security name
+        name = re.sub(r"@\s*[\d.,]*\s*$", "", value.strip())
+        return " ".join(name.split()).upper()
 
     @staticmethod
     def _dividend_dates(data: dict) -> list[date]:
@@ -1009,11 +1060,13 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     def _map_dividend(
         self, securities_account_id: str, flow: dict, event: dict, details: dict
     ) -> Optional[StockTx]:
+        event_currency = details.get("eventCurrency")
         if (
             details.get("eventType") != "DE"
             or details.get("originEmissionIsin") != event["isin"]
-            or details.get("eventCurrency") != flow["currency"]
-            or details.get("originEmissionCurrency") != flow["currency"]
+            or not isinstance(event_currency, str)
+            or not event_currency
+            or details.get("originEmissionCurrency") != event_currency
             or flow["currency"] != "EUR"
             or self._dividend_name(details.get("toolDescription") or "")
             != self._dividend_name(event["toolDescription"])
@@ -1063,13 +1116,21 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                 return None
             gross = gross_per_share * shares
             withholding = (origin_tax + destination_tax) * shares
-            amount = round(gross, 2)
-            retentions = round(withholding, 2)
-            if (
-                round(gross - withholding, 2) != net_amount
-                or amount != net_amount + retentions
-            ):
-                return None
+            if event_currency != flow["currency"]:
+                converted = self._foreign_dividend_amounts(
+                    gross, withholding, net_amount
+                )
+                if not converted:
+                    return None
+                amount, retentions = converted
+            else:
+                amount = round(gross, 2)
+                retentions = round(withholding, 2)
+                if (
+                    round(gross - withholding, 2) != net_amount
+                    or amount != net_amount + retentions
+                ):
+                    return None
         except (KeyError, TypeError, ValueError, ArithmeticError):
             return None
         return StockTx(
@@ -1093,6 +1154,22 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
             source=DataSource.REAL,
             linked_tx=flow["reference"],
         )
+
+    @staticmethod
+    def _foreign_dividend_amounts(
+        gross: Dezimal, withholding: Dezimal, net_amount: Dezimal
+    ) -> Optional[tuple[Dezimal, Dezimal]]:
+        # The EUR cash credit is authoritative and MyInvestor exposes no FX rate,
+        # so the rate is implied from it; retentions absorb the rounding so that
+        # amount == net_amount + retentions holds exactly.
+        net = gross - withholding
+        if net <= 0:
+            return None
+        exchange_rate = net_amount / net
+        if not exchange_rate.val.is_finite() or exchange_rate <= 0:
+            return None
+        amount = round(gross * exchange_rate, 2)
+        return amount, amount - net_amount
 
     async def _fetch_dividends(
         self, securities_account_id: str, flows: list[dict]
@@ -1149,7 +1226,11 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     dividends.append(dividend)
                     continue
             self._log.warning(
-                "MyInvestor dividend flow %s could not be uniquely reconciled", cash_ref
+                "MyInvestor dividend flow %s could not be uniquely reconciled: "
+                "%d matching events, %d with a mapped dividend",
+                cash_ref,
+                len(candidates),
+                sum(1 for _, dividend in candidates if dividend),
             )
         return dividends
 

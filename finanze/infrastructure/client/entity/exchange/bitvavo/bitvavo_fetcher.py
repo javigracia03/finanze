@@ -11,6 +11,9 @@ from domain.entity_login import EntityLoginParams, EntityLoginResult
 from domain.fetch_record import DataSource
 from domain.fetch_result import FetchOptions
 from domain.global_position import (
+    Account,
+    Accounts,
+    AccountType,
     CryptoCurrencies,
     CryptoCurrencyPosition,
     CryptoCurrencyWallet,
@@ -72,14 +75,27 @@ class BitvavoFetcher(FinancialEntityFetcher):
         prices = await self._build_price_index()
 
         positions = []
+        accounts = []
         for balance in balances:
             symbol = balance.get("symbol")
-            if not symbol or symbol in FIAT_CURRENCIES:
+            if not symbol:
                 continue
             amount = (_to_dezimal(balance.get("available")) or Dezimal(0)) + (
                 _to_dezimal(balance.get("inOrder")) or Dezimal(0)
             )
             if amount == 0:
+                continue
+
+            if symbol in FIAT_CURRENCIES:
+                accounts.append(
+                    Account(
+                        id=uuid4(),
+                        total=amount,
+                        currency=symbol,
+                        type=AccountType.VIRTUAL_WALLET,
+                        source=DataSource.REAL,
+                    )
+                )
                 continue
 
             price = prices.get(f"{symbol}-{QUOTE_CURRENCY}")
@@ -95,14 +111,18 @@ class BitvavoFetcher(FinancialEntityFetcher):
                 )
             )
 
+        products = {
+            ProductType.CRYPTO: CryptoCurrencies(
+                [CryptoCurrencyWallet(assets=positions)]
+            )
+        }
+        if accounts:
+            products[ProductType.ACCOUNT] = Accounts(accounts)
+
         return GlobalPosition(
             id=uuid4(),
             entity=BITVAVO,
-            products={
-                ProductType.CRYPTO: CryptoCurrencies(
-                    [CryptoCurrencyWallet(assets=positions)]
-                )
-            },
+            products=products,
         )
 
     async def _build_price_index(self) -> dict[str, Dezimal]:

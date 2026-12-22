@@ -16,6 +16,23 @@ from domain.instrument import (
 
 _LIQUID_EXCHANGES = ("MC", "MI", "XD", "XC", "F", "DE", "AS", "VI", "L")
 _STALE_EXCHANGES = ("MU", "HA", "HM", "DU", "SG", "OQX", "MX")
+_LEGAL_FORMS = {
+    "AG",
+    "CO",
+    "CORP",
+    "CORPORATION",
+    "INC",
+    "INCORPORATED",
+    "LIMITED",
+    "LTD",
+    "NV",
+    "PLC",
+    "SA",
+    "SE",
+    "SGPS",
+    "SGPSSA",
+    "SPA",
+}
 
 
 class YFinanceClient:
@@ -217,6 +234,69 @@ class YFinanceClient:
             )
 
         seen: set[str] = set()
+        picked, failed = self._pick_history(
+            candidates, seen, request, from_date, to_date
+        )
+        if picked is None:
+            listings = await self._broker_listing_candidates(request)
+            picked, listings_failed = self._pick_history(
+                listings, seen, request, from_date, to_date
+            )
+            failed = failed or listings_failed
+        if picked is not None:
+            points, candidate = picked
+            return points, candidate, "yfinance"
+        if failed:
+            raise InstrumentProviderUnavailable(query)
+        return [], None, None
+
+    async def _broker_listing_candidates(
+        self, request: InstrumentDataRequest
+    ) -> list[str]:
+        # an ISIN lookup often returns only the primary listing, so a holding in
+        # another currency is searched by company name; only the symbol the
+        # broker reports is kept, as a name also matches other share classes
+        ticker = self._base_ticker(request.ticker)
+        if not ticker or not request.name:
+            return []
+        for name_query in self._company_name_queries(request.name):
+            listings = await self._resolve_symbol_candidates(name_query, request.type)
+            matching = [
+                symbol
+                for symbol in listings
+                if symbol.rsplit(".", 1)[0].upper() == ticker
+            ]
+            if matching:
+                return matching
+        return []
+
+    @staticmethod
+    def _base_ticker(ticker: Optional[str]) -> Optional[str]:
+        # brokers append the market to the symbol, as in "BTG US"
+        if not ticker or not ticker.split():
+            return None
+        return ticker.split()[0].upper()
+
+    @staticmethod
+    def _company_name_queries(name: str) -> list[str]:
+        words = name.replace(",", " ").split()
+        while words and words[-1].upper().replace(".", "") in _LEGAL_FORMS:
+            words.pop()
+        if not words:
+            return []
+        queries = [" ".join(words)]
+        if words[0] not in queries:
+            queries.append(words[0])
+        return queries
+
+    def _pick_history(
+        self,
+        candidates: list[str],
+        seen: set[str],
+        request: InstrumentDataRequest,
+        from_date,
+        to_date,
+    ) -> tuple[Optional[tuple[list, str]], bool]:
         fallback: tuple[list, str] | None = None
         failed = False
         for candidate in candidates:
@@ -240,15 +320,10 @@ class YFinanceClient:
             for point in points:
                 point.currency = currency
             if self._is_liquid(points):
-                return points, candidate, "yfinance"
+                return (points, candidate), failed
             if fallback is None:
                 fallback = (points, candidate)
-        if fallback is not None:
-            points, candidate = fallback
-            return points, candidate, "yfinance"
-        if failed:
-            raise InstrumentProviderUnavailable(query)
-        return [], None, None
+        return fallback, failed
 
     async def get_splits(
         self,
