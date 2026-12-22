@@ -1021,7 +1021,9 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
     def _dividend_name(value: str) -> str:
         if not isinstance(value, str):
             return ""
-        return " ".join(value.strip().removesuffix("@").split()).upper()
+        # the cash concept ends in "@" or "@ <shares held>" after the security name
+        name = re.sub(r"@\s*[\d.,]*\s*$", "", value.strip())
+        return " ".join(name.split()).upper()
 
     @staticmethod
     def _dividend_dates(data: dict) -> list[date]:
@@ -1224,7 +1226,11 @@ class MyInvestorFetcherV2(FinancialEntityFetcher):
                     dividends.append(dividend)
                     continue
             self._log.warning(
-                "MyInvestor dividend flow %s could not be uniquely reconciled", cash_ref
+                "MyInvestor dividend flow %s could not be uniquely reconciled: "
+                "%d matching events, %d with a mapped dividend",
+                cash_ref,
+                len(candidates),
+                sum(1 for _, dividend in candidates if dividend),
             )
         return dividends
 

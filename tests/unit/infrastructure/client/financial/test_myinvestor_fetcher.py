@@ -486,6 +486,27 @@ async def _classify_dividends(fetcher, registered=None, options=None, min_date=N
     )
 
 
+@pytest.mark.parametrize(
+    "concept",
+    ["JPM GB EQ PR IN ACT UT E-U D @", "JPM GB EQ PR IN ACT UT E-U D @ 1233"],
+)
+def test_dividend_concept_names_the_security_without_the_shares_held(concept):
+    assert MyInvestorFetcherV2._dividend_name(concept) == (
+        MyInvestorFetcherV2._dividend_name("JPM GB EQ PR IN ACT UT E-U D")
+    )
+
+
+@pytest.mark.asyncio
+async def test_dividend_reconciles_when_the_concept_shows_the_shares_held():
+    fetcher = _dividend_fetcher(
+        flows=[_dividend_flow(concept="JPM GB EQ PR IN ACT UT E-U D @ 1")]
+    )
+
+    result = await _classify_dividends(fetcher)
+
+    assert len(result["dividends"]) == 1
+
+
 @pytest.mark.asyncio
 async def test_dividends_require_paid_cash_and_reconcile_per_share_tax():
     fetcher = _dividend_fetcher(
